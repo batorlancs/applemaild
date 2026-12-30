@@ -33,6 +33,36 @@ pub fn keep_file(data_dir: str, key: u64, part: str, name: str, move bytes: Vec<
     } catch { std.sys.IoError { .. } => .None }
 }
 
+/// Where the files of one draft are kept until it is sent: a folder per file, named by the
+/// file's number, so two files of one draft can have the same name.
+pub fn draft_dir(data_dir: str, draft: i64) -> str {
+    "${data_dir}/drafts/${draft}"
+}
+
+pub fn draft_file_path(data_dir: str, draft: i64, file: i64, name: str) -> str {
+    "${draft_dir(data_dir, draft)}/${file}/${safe_name(name)}"
+}
+
+/// Writes the bytes of a draft's file into applemaild's own folder, which only this user can read.
+pub fn keep_draft_file(data_dir: str, draft: i64, file: i64, name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        make_own_dir(data_dir)?
+        std.sys.Fs.make_dir_all("${draft_dir(data_dir, draft)}/${file}")?
+        std.sys.Fs.write(draft_file_path(data_dir, draft, file, name), bytes.to_vec())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes the bytes of one file of a draft. The path is made of numbers only.
+pub fn drop_draft_file(data_dir: str, draft: i64, file: i64) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree("${draft_dir(data_dir, draft)}/${file}")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes the bytes of every file of a draft: when it is deleted, and when it has been sent.
+pub fn drop_draft_files(data_dir: str, draft: i64) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(draft_dir(data_dir, draft))?; true } catch { std.sys.IoError { .. } => false }
+}
+
 /// Makes applemaild's own folder, for this user only: it holds the text of all mail.
 pub fn make_own_dir(data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(data_dir)? { return }

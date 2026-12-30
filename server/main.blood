@@ -149,7 +149,9 @@ fn answer_requests(port: u16, state: std.sync.Shared<std.sync.Mutex<State>>, ben
     try {
         provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.Memory(http.SseHubConfig {}), Api(state) } {
             provide { Live(state), Tick(state, bench) } {
-                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(200) })?
+                // The longest request any route takes: a file of a draft. Each route has its own limit
+                // (`Api.routes`), and nobody without the token gets as far as a body (`Live.check_head`).
+                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(200), config: http.Config { max_body: FILES_CAP + 65536 } })?
             }
         }
         0u8

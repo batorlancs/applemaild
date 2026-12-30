@@ -10,10 +10,10 @@ const TOOLS_READ: str = r#"{"name":"mail_search","description":"Search all mail 
 const TOOLS_ACTIONS: str = r#"
 {"name":"mail_action","description":"Change one message: mark it read or unread, flag or unflag it, move it to a mailbox, archive it, or move it to Trash. Nothing is permanently deleted, and every change can be undone. Returns a job id at once; Mail does the change about a second later, and mail_job says how it went. Changes to one message run in the order asked. On Gmail accounts archive is refused (Mail cannot do it), and a message in Trash can only be moved to All Mail, and from there into a mailbox 3 minutes later.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"action":{"type":"string","enum":["read","unread","flag","unflag","move","archive","trash"]},"mailbox":{"type":"string","description":"target mailbox id for move"}},"required":["id","action"]}},
 {"name":"mail_drafts","description":"List drafts kept by applemaild. Drafts are not in Mail until someone sends them.","inputSchema":{"type":"object","properties":{}}},
-{"name":"mail_draft","description":"Read one draft, with its body and revision.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
-{"name":"mail_draft_new","description":"Create a draft. Nothing is sent and nothing reaches Mail; a person reviews it and sends it later. from is the address of the account to send from (an account address from mail_folders) and is needed before it can be sent. to, cc and bcc are plain addresses separated by commas, without names. body is plain text.","inputSchema":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}}}},
-{"name":"mail_draft_edit","description":"Change a draft that has not been sent. Give its id and any fields to change.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},
-{"name":"mail_draft_delete","description":"Delete a draft that has not been sent.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"mail_draft","description":"Read one draft, with its body, revision and the names of its files.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"mail_draft_new","description":"Create a draft. Nothing is sent and nothing reaches Mail; a person reviews it and sends it later. For a new message give from (the address of the account to send from, an account address from mail_folders), to, subject and body. To answer a message give kind reply or reply_all and message (its id); to pass one on give kind forward and message. Then from, to, cc and the subject are filled in from that message, the message's text is put under your body, and a forward takes the message's files along; give only body, and to for a forward. to, cc and bcc are recipients separated by commas, each an address or a name with its address: ann@example.com, Ann Lee <ann@example.com>. body is plain text. The answer lists the draft's files.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["new","reply","reply_all","forward"]},"message":{"type":"string","description":"id of the message to answer or pass on"},"quote":{"type":"boolean","description":"false leaves the message's text out of a reply or forward","default":true},"from":{"type":"string"},"to":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}}}},
+{"name":"mail_draft_edit","description":"Change a draft that has not been sent. Give its id and any fields to change. Whether it is a reply and to which message cannot be changed: make a new draft for that.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},
+{"name":"mail_draft_delete","description":"Delete a draft and its files. Sends nothing. A draft that is being sent right now cannot be deleted.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
 {"name":"mail_job","description":"Check a queued change or send job by the id its start returned.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#
 
 const TOOL_SEND: str = r#"
@@ -21,7 +21,7 @@ const TOOL_SEND: str = r#"
 
 const ABOUT: str = "Read-only access to the mail that Apple Mail keeps on this Mac. Find messages with mail_search or mail_list, then read one with mail_read. Nothing here can send, move, delete or mark mail."
 
-const ABOUT_ACTIONS: str = "Access to the mail that Apple Mail keeps on this Mac. Find messages with mail_search or mail_list, then read one with mail_read. With this token mail_action can mark, flag, move, archive or trash a message, and drafts can be written and changed here. Nothing can be deleted for good, and a draft stays on this Mac until a person sends it. Never change a message the user did not ask you to change."
+const ABOUT_ACTIONS: str = "Access to the mail that Apple Mail keeps on this Mac. Find messages with mail_search or mail_list, then read one with mail_read. With this token mail_action can mark, flag, move, archive or trash a message, and drafts can be written and changed here, as new messages, replies or forwards. Nothing can be deleted for good, and a draft stays on this Mac until a person sends it. Never change a message the user did not ask you to change."
 
 const ABOUT_SEND: str = " DANGER: mail_send_draft is switched on in this server. It sends at once, to real people, and cannot be taken back. Use it only when the user asked you, in so many words, to send this very message."
 
@@ -138,27 +138,27 @@ fn call(mut st: State, name: str, q: std.bytes.Bytes, raw: [u8], level: u8, mut 
         let args = try { c.field("params")?.field("arguments")? } catch { _ => return false }
         let built = try { arguments_as_json(args, mut body)?; true } catch { _ => false }
         if !built { return false }
-        if name == "mail_action" { status = answer_write(mut st, ACTIONS, "", "", body.view_of(), "", mut r) }
-        else if name == "mail_draft_new" { status = answer_write(mut st, DRAFT_CREATE, "", "", body.view_of(), "", mut r) }
-        else { write_id = query_value(q.view_of(), "id") ?? ""; status = answer_write(mut st, DRAFT_EDIT, write_id.clone(), "", body.view_of(), "", mut r) }
+        if name == "mail_action" { status = answer_write(mut st, ACTIONS, "", "", "", body.view_of(), "", mut r) }
+        else if name == "mail_draft_new" { status = answer_write(mut st, DRAFT_CREATE, "", "", "", body.view_of(), "", mut r) }
+        else { write_id = query_value(q.view_of(), "id") ?? ""; status = answer_write(mut st, DRAFT_EDIT, write_id.clone(), "", "", body.view_of(), "", mut r) }
     } else if name == "mail_drafts" {
-        status = answer_write(mut st, DRAFTS, "", "", [], "", mut r)
+        status = answer_write(mut st, DRAFTS, "", "", "", [], "", mut r)
     } else if name == "mail_draft" {
         write_id = query_value(q.view_of(), "id") ?? ""
-        status = answer_write(mut st, DRAFT_GET, write_id.clone(), "", [], "", mut r)
+        status = answer_write(mut st, DRAFT_GET, write_id.clone(), "", "", [], "", mut r)
     } else if name == "mail_draft_delete" {
         write_id = query_value(q.view_of(), "id") ?? ""
-        status = answer_write(mut st, DRAFT_DELETE, write_id.clone(), "", [], "", mut r)
+        status = answer_write(mut st, DRAFT_DELETE, write_id.clone(), "", "", [], "", mut r)
     } else if name == "mail_job" {
         write_id = query_value(q.view_of(), "id") ?? ""
-        status = answer_write(mut st, JOB, write_id.clone(), "", [], "", mut r)
+        status = answer_write(mut st, JOB, write_id.clone(), "", "", [], "", mut r)
     } else if name == "mail_send_draft" {
         if !(st.cfg.allow_mcp_send && level >= 2) { return false }
         write_id = query_value(q.view_of(), "id") ?? ""
         let confirm = query_value(q.view_of(), "confirm") ?? ""
         let idem = query_value(q.view_of(), "key") ?? ""
         let qs = "confirm=${confirm}"
-        status = answer_write(mut st, DRAFT_SEND, write_id.clone(), std.bytes.of_str(qs), [], idem.clone(), mut r)
+        status = answer_write(mut st, DRAFT_SEND, write_id.clone(), "", std.bytes.of_str(qs), [], idem.clone(), mut r)
     } else {
         return false
     }

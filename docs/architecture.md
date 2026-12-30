@@ -32,10 +32,10 @@ In reading order:
 | `live.blood` | `/v1/events`, and the tick that follows Mail and tells the listeners |
 | `wal.blood` | tells Mail's own notes from a write that matters, by the pages in the write-ahead log |
 | `store.blood` | applemaild's own store: the search index and drafts; the indexer |
-| `datadir.blood` | the rest of applemaild's own folder: the token, Google's permission, copies of files |
+| `datadir.blood` | the rest of applemaild's own folder: the tokens, Google's permission, copies of files, the files of drafts |
 | `find.blood`, `findserve.blood` | the ranked search: its index and matching; the worker that builds it, and its answer |
 | `search.blood`, `text.blood` | exact search over the store, snippets; folding, hashing, query values |
-| `writes.blood` | reversible actions, drafts, the job queue and the write worker |
+| `writes.blood` | reversible actions, drafts (new, reply, forward) and their files, the job queue, the write worker, the news for `/v1/events` |
 | `mcp.blood` | the same reads as MCP tools, plus action/draft tools for a stronger token, send only with the dangerous flag |
 | `mailapp.blood` | the only file that talks to Mail.app: reading help outside `@writes`, actions and send inside it |
 | `google.blood`, `googleallow.blood` | asks Google whether there is new Gmail, and the command that allows it (`google.md`) |
@@ -50,6 +50,9 @@ In reading order:
   and time of Mail's index files; once they have been quiet for one look, or busy for 2 s, it
   loads a new picture, compares it with the old one (`diff`), and adds the differences to the
   change list under a new revision. A request waits at most one load.
+- **The door is asked twice.** `Live.check_head` asks it on the head of a request, before the
+  body is read (token, host, no web page, and the token's scope for the route), and each route
+  has its own limit for a body (`Api.routes`). `Api.handle` asks again for the level.
 - **The door** (`server/door.blood`) is asked before the router: a request without the token, under
   another host name or from a web page learns nothing, not even which routes there are.
 - **Lists and subject search** never touch a disk: they walk the lists in memory. A search word
@@ -77,7 +80,15 @@ In reading order:
   applemaild's own sentences, picked by AppleScript's error number: never Mail's words, which
   can name a mailbox or an address. Drafts are the `drafts` table of `store.db`, opened by
   `open_drafts`, which never empties the index; a send that the server did not see end becomes
-  `unknown` at the next start. Trash and archive are moves, never `delete`. What Mail's scripting
+  `unknown` at the next start. A draft's files are rows of `draft_files` and bytes under
+  `drafts/<draft>/<file>/` in applemaild's folder; adding or removing one moves the draft a
+  revision on, like any other change to what would go out. A reply or a forward is Mail's own
+  (`reply`, `forward`), for the headers and the answered mark, with Mail's recipients and text
+  taken out and the draft's put in; what the server fills in when such a draft is made
+  (`fill_from_message`) is only a start that the client can change. The worker reads the draft
+  and looks the message up when the send's turn comes. Every step of a job and every change of
+  a draft is put in `WriteState.news`, and the tick sends it to the listeners whose token may
+  read drafts. Trash and archive are moves, never `delete`. What Mail's scripting
   cannot really do on Gmail is refused and not tried: `plan_action` and the rest after a restore
   (`rest_left`) hold what was measured. MCP shows actions
   and drafts only to an `actions` token, and sending only to a `send` token when the server has

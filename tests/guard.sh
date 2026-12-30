@@ -2,8 +2,9 @@
 # The safety check. The default server is read-only; the few routes that can change mail are
 # named here one by one, and what can change mail lives in one marked block of one file.
 #   1. Everything said to Mail.app is in server/mailapp.blood. Outside the `@writes` block it
-#      holds none of the words that change mail; inside it never deletes mail; and only the
-#      write worker (server/writes.blood) uses what is inside.
+#      holds none of the words that change mail; inside it never deletes mail (the one thing
+#      taken away is the recipients Mail itself put on a message it has not sent yet); and
+#      only the write worker (server/writes.blood) uses what is inside.
 #   2. Mail's own files are only ever opened for reading.
 #   3. Only GET and HEAD routes, except refresh, MCP and the named write routes.
 # Exit 1 with the offending lines when a rule is broken.
@@ -23,8 +24,12 @@ fi
 
 # 1c. Nothing in the `@writes` block may permanently delete a message.
 if [ -f server/mailapp.blood ]; then
-    hits=$(awk '/@writes-begin/{skip=1;next} /@writes-end/{skip=0;next} skip && $0 !~ /^[ \t]*\/\// {print NR ":" $0}' server/mailapp.blood | grep -i -E '\bdelete\b|empty trash|erase')
+    hits=$(awk '/@writes-begin/{skip=1;next} /@writes-end/{skip=0;next} skip && $0 !~ /^[ \t]*\/\// {print NR ":" $0}' server/mailapp.blood | grep -i -E '\bdelete\b|empty trash|erase' | grep -v -E '^[0-9]+:delete every (to|cc|bcc) recipient of outMsg$')
     if [ -n "$hits" ]; then echo "guard: a permanent delete is in server/mailapp.blood's @writes block:"; echo "$hits"; bad=1; fi
+    # The recipients above may only be taken off `outMsg`, and that is never mail: only a
+    # message Mail has just made and not sent.
+    hits=$(grep -n -E 'set outMsg to|to outMsg[ \t]*$' server/mailapp.blood | grep -v -E '^[0-9]+:set outMsg to (make new outgoing message with properties \{[^}]*\}|reply orig opening window false|forward orig opening window false)$')
+    if [ -n "$hits" ]; then echo "guard: outMsg in server/mailapp.blood is something other than a message Mail has not sent yet:"; echo "$hits"; bad=1; fi
 fi
 
 # 1d. What is in the `@writes` block is used by the write worker and by nothing else.
@@ -42,7 +47,7 @@ hits=$(grep -n -E 'Fs\.(write|rename|remove|remove_tree|truncate|write_at|write_
 if [ -n "$hits" ]; then echo "guard: a file is changed outside server/datadir.blood and server/mailapp.blood:"; echo "$hits"; bad=1; fi
 
 # 4. Only GET and HEAD routes, except the two that change nothing in mail.
-hits=$(grep -n -E 'b\.add\(\.(Post|Put|Patch|Delete)' $sources | grep -v -E '"/v1/refresh"|"/mcp"|"/v1/actions"|"/v1/drafts"|"/v1/drafts/\{id\}"|"/v1/drafts/\{id\}/send"')
+hits=$(grep -n -E 'b\.add[a-z_]*\(\.(Post|Put|Patch|Delete)' $sources | grep -v -E '"/v1/refresh"|"/mcp"|"/v1/actions"|"/v1/drafts"|"/v1/drafts/\{id\}"|"/v1/drafts/\{id\}/send"|"/v1/drafts/\{id\}/files"|"/v1/drafts/\{id\}/files/\{file\}"')
 if [ -n "$hits" ]; then echo "guard: a route that is not read-only:"; echo "$hits"; bad=1; fi
 
 # 5. The network is Google's three addresses, with the permission that can read no text and change

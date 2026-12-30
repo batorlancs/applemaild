@@ -60,6 +60,11 @@ e2e-writes: build fixtures
 e2e-writes-live account: build
     python3 tests/e2e/writes_live.py --binary out/applemaild --account {{account}}
 
+# What state Mail is in for sending by script: running, hidden, stuck threads, the feature flag.
+# Only looks, prints numbers only. What each line means: docs/troubleshooting.md.
+doctor port="8025":
+    sh tests/mail-doctor.sh {{port}}
+
 # Rules that must hold on the real mailbox. Prints counts and timings only.
 e2e-real: build
     python3 tests/e2e/real.py --binary out/applemaild

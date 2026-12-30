@@ -34,8 +34,20 @@ const SCHEMA: [str; 4] = [
 
 /// Drafts stay here until sent. Their table is apart from the index's on purpose: it is made
 /// when the first draft is asked about, and `EMPTY` never drops it, so a new index version or a
-/// rebuild cannot lose a draft.
-const DRAFTS_TABLE: str = "CREATE TABLE IF NOT EXISTS drafts (id INTEGER PRIMARY KEY, sender TEXT NOT NULL DEFAULT '', to_addr TEXT NOT NULL DEFAULT '', cc TEXT NOT NULL DEFAULT '', bcc TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'draft', error TEXT NOT NULL DEFAULT '', send_key TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0)"
+/// rebuild cannot lose a draft. A draft's number is never given to another draft
+/// (`AUTOINCREMENT`): a client that still holds the number of a deleted one must not find a
+/// stranger under it.
+const DRAFTS_TABLE: str = "CREATE TABLE IF NOT EXISTS drafts (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL DEFAULT '', to_addr TEXT NOT NULL DEFAULT '', cc TEXT NOT NULL DEFAULT '', bcc TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'draft', error TEXT NOT NULL DEFAULT '', send_key TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'new', about TEXT NOT NULL DEFAULT '')"
+
+/// The drafts of a store from before replies, moved into the table as it is now: each is a new
+/// message, and keeps its number.
+const DRAFTS_MOVE: [str; 5] = [
+    "BEGIN IMMEDIATE",
+    "ALTER TABLE drafts RENAME TO drafts_before",
+    "CREATE TABLE drafts (id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT NOT NULL DEFAULT '', to_addr TEXT NOT NULL DEFAULT '', cc TEXT NOT NULL DEFAULT '', bcc TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'draft', error TEXT NOT NULL DEFAULT '', send_key TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'new', about TEXT NOT NULL DEFAULT '')",
+    "INSERT INTO drafts (id, sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated) SELECT id, sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated FROM drafts_before",
+    "DROP TABLE drafts_before",
+]
 
 fn run_all(db: sqlite3.Db, statements: [str]) needs { sqlite3.Lib } fails { sqlite3.Error } {
     for sql in statements {
@@ -352,6 +364,10 @@ pub fn index_once(cfg: Config, limit: u64, quiet: bool) -> IndexReport needs { s
     report
 }
 
+/// The files that go out with a draft. Their bytes are in applemaild's folder
+/// (`server/datadir.blood`); a row stays after sending as the record of what went.
+const DRAFT_FILES_TABLE: str = "CREATE TABLE IF NOT EXISTS draft_files (id INTEGER PRIMARY KEY AUTOINCREMENT, draft INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL)"
+
 /// Opens the store for drafts. Unlike `open_store` it never empties the index, whatever version
 /// wrote it: a draft request must not cost the search index.
 fn open_drafts(data_dir: str) -> sqlite3.Db needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
@@ -361,7 +377,20 @@ fn open_drafts(data_dir: str) -> sqlite3.Db needs { sqlite3.Lib, std.sys.Fs } fa
     // A store that is new gets the index's tables too, so the server reads it as an index with
     // nothing in it yet and not as a broken one.
     if (db.int("SELECT v FROM meta WHERE k = 'schema'") ?? 0) == 0 { run_all(db, SCHEMA)? }
-    run_all(db, [DRAFTS_TABLE])?
+    run_all(db, [DRAFTS_TABLE, DRAFT_FILES_TABLE])?
+    // Only a table that was read and has no `kind` is moved: a question that fails is not "no".
+    if db.int("SELECT count(*) FROM pragma_table_info('drafts') WHERE name = 'kind'")? == 0 {
+        try {
+            run_all(db, DRAFTS_MOVE)?
+            db.exec("COMMIT")?
+        } catch {
+            e => {
+                // Nothing half moved stays, and the store is not left locked.
+                let _ = try { db.exec("ROLLBACK")?; true } catch { _ => false }
+                fail e
+            },
+        }
+    }
     db
 }
 
@@ -380,6 +409,10 @@ pub struct Draft {
     send_key: str
     created: i64
     updated: i64
+    /// `new`, `reply`, `reply_all` or `forward`, and for the last three the id of the message
+    /// it answers or passes on.
+    kind: str
+    about: str
 }
 
 fn draft_row(q: sqlite3.Stmt) -> Draft needs { sqlite3.Lib } {
@@ -387,10 +420,11 @@ fn draft_row(q: sqlite3.Stmt) -> Draft needs { sqlite3.Lib } {
         id: q.int(0), sender: q.text(1), to_addr: q.text(2), cc: q.text(3), bcc: q.text(4),
         subject: q.text(5), body: q.text(6), revision: q.int(7), state: q.text(8),
         error: q.text(9), send_key: q.text(10), created: q.int(11), updated: q.int(12),
+        kind: q.text(13), about: q.text(14),
     }
 }
 
-const DRAFT_COLS: str = "id, sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated"
+const DRAFT_COLS: str = "id, sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated, kind, about"
 
 pub fn draft_list(data_dir: str) -> Vec<Draft> needs { sqlite3.Lib, std.sys.Fs } {
     let out: Vec<Draft> = []
@@ -421,7 +455,7 @@ pub fn draft_get(data_dir: str, id: i64) -> Option<Draft> needs { sqlite3.Lib, s
 pub fn draft_insert(data_dir: str, d: Draft, key: str) -> Option<i64> needs { sqlite3.Lib, std.sys.Fs } {
     let db = try { open_drafts(data_dir)? } catch { _ => return .None }
     defer db.close()
-    let q = try { db.prepare("INSERT INTO drafts (sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'draft', '', ?7, ?8, ?8)")? } catch { _ => return .None }
+    let q = try { db.prepare("INSERT INTO drafts (sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated, kind, about) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'draft', '', ?7, ?8, ?8, ?9, ?10)")? } catch { _ => return .None }
     defer q.finalize()
     q.bind_text(1, d.sender)
     q.bind_text(2, d.to_addr)
@@ -431,6 +465,8 @@ pub fn draft_insert(data_dir: str, d: Draft, key: str) -> Option<i64> needs { sq
     q.bind_text(6, d.body)
     q.bind_text(7, key)
     q.bind_int(8, d.updated)
+    q.bind_text(9, d.kind)
+    q.bind_text(10, d.about)
     let _ = try { q.run()?; true } catch { _ => return .None }
     Option.Some(db.last_rowid())
 }
@@ -459,11 +495,110 @@ pub fn draft_save(data_dir: str, id: i64, rev: i64, d: Draft, key: str) -> bool 
 pub fn draft_delete(data_dir: str, id: i64) -> bool needs { sqlite3.Lib, std.sys.Fs } {
     let db = try { open_drafts(data_dir)? } catch { _ => return false }
     defer db.close()
-    let q = try { db.prepare("DELETE FROM drafts WHERE id = ?1 AND state IN ('draft', 'failed')")? } catch { _ => return false }
+    let q = try { db.prepare("DELETE FROM drafts WHERE id = ?1 AND state != 'sending'")? } catch { _ => return false }
     defer q.finalize()
     q.bind_int(1, id)
     let _ = try { q.run()?; true } catch { _ => return false }
+    if db.changes() != 1 { return false }
+    let files = try { db.prepare("DELETE FROM draft_files WHERE draft = ?1")? } catch { _ => return true }
+    defer files.finalize()
+    files.bind_int(1, id)
+    let _ = try { files.run()?; true } catch { _ => true }
+    true
+}
+
+/// One file of a draft.
+pub struct DraftFile {
+    id: i64
+    draft: i64
+    name: str
+    size: i64
+}
+
+/// The files of one draft in the order they were added, or of every draft when `draft` is -1.
+pub fn draft_files(data_dir: str, draft: i64) -> Vec<DraftFile> needs { sqlite3.Lib, std.sys.Fs } {
+    let out: Vec<DraftFile> = []
+    let db = try { open_drafts(data_dir)? } catch { _ => return out }
+    defer db.close()
+    let q = try { db.prepare("SELECT id, draft, name, size FROM draft_files WHERE ?1 < 0 OR draft = ?1 ORDER BY id")? } catch { _ => return out }
+    defer q.finalize()
+    q.bind_int(1, draft)
+    while true {
+        let more = try { q.next()? } catch { _ => break }
+        if !more { break }
+        out.push(DraftFile { id: q.int(0), draft: q.int(1), name: q.text(2), size: q.int(3) })
+    }
+    out
+}
+
+/// Moves a draft that is still at `rev` and not sent one revision on. A change to its files is
+/// a change to what will go out, so whoever agreed to an older revision has not agreed to this.
+fn step_draft(db: sqlite3.Db, draft: i64, rev: i64, now_s: i64) -> bool needs { sqlite3.Lib } fails { sqlite3.Error } {
+    let q = db.prepare("UPDATE drafts SET revision = revision + 1, updated = ?1, state = 'draft', error = '' WHERE id = ?2 AND revision = ?3 AND state IN ('draft', 'failed')")?
+    defer q.finalize()
+    q.bind_int(1, now_s)
+    q.bind_int(2, draft)
+    q.bind_int(3, rev)
+    q.run()?
     db.changes() == 1
+}
+
+fn file_add(db: sqlite3.Db, draft: i64, rev: i64, name: str, size: i64, now_s: i64) -> i64 needs { sqlite3.Lib } fails { sqlite3.Error } {
+    db.exec("BEGIN IMMEDIATE")?
+    if !step_draft(db, draft, rev, now_s)? {
+        db.exec("ROLLBACK")?
+        return 0
+    }
+    let q = db.prepare("INSERT INTO draft_files (draft, name, size) VALUES (?1, ?2, ?3)")?
+    defer q.finalize()
+    q.bind_int(1, draft)
+    q.bind_text(2, name)
+    q.bind_int(3, size)
+    q.run()?
+    let id = db.last_rowid()
+    db.exec("COMMIT")?
+    id
+}
+
+/// Notes a file for a draft that is still at `rev`, and gives the file's number; 0 when the
+/// draft has changed or is sent. The caller then writes the bytes.
+pub fn draft_file_add(data_dir: str, draft: i64, rev: i64, name: str, size: i64, now_s: i64) -> i64 needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return 0 }
+    defer db.close()
+    try { file_add(db, draft, rev, name, size, now_s)? } catch { _ => 0 }
+}
+
+fn file_remove(db: sqlite3.Db, draft: i64, rev: i64, file: i64, now_s: i64) -> bool needs { sqlite3.Lib } fails { sqlite3.Error } {
+    db.exec("BEGIN IMMEDIATE")?
+    let stepped = step_draft(db, draft, rev, now_s)?
+    let q = db.prepare("DELETE FROM draft_files WHERE id = ?1 AND draft = ?2")?
+    defer q.finalize()
+    q.bind_int(1, file)
+    q.bind_int(2, draft)
+    q.run()?
+    if !stepped || db.changes() != 1 {
+        db.exec("ROLLBACK")?
+        return false
+    }
+    db.exec("COMMIT")?
+    true
+}
+
+/// Takes a file off a draft that is still at `rev`.
+pub fn draft_file_remove(data_dir: str, draft: i64, rev: i64, file: i64, now_s: i64) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return false }
+    defer db.close()
+    try { file_remove(db, draft, rev, file, now_s)? } catch { _ => false }
+}
+
+/// Forgets a file whose bytes could not be written.
+pub fn draft_file_forget(data_dir: str, file: i64) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return false }
+    defer db.close()
+    let q = try { db.prepare("DELETE FROM draft_files WHERE id = ?1")? } catch { _ => return false }
+    defer q.finalize()
+    q.bind_int(1, file)
+    try { q.run()?; true } catch { _ => false }
 }
 
 /// Moves a draft to sending when its revision and state allow it.

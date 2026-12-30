@@ -81,7 +81,7 @@ end if
 end run"#
 
 pub fn check_account(address: str) -> bool needs { std.sys.Process } {
-    start(["/usr/bin/osascript", "-e", CHECK_ONE, address.clone()])
+    start(["/usr/bin/osascript", "-e", CHECK_ONE, "--", address.clone()])
 }
 
 /// Opens a page in the browser.
@@ -99,7 +99,7 @@ pub fn screen_is_locked() -> bool needs { std.sys.Process } {
 
 /// Asks Mail to save the attachments of one message into `dest_dir`.
 pub fn fetch_attachments(account: str, mailbox_path: str, rowid: i64, dest_dir: str) -> bool needs { std.sys.Process } {
-    start(["/usr/bin/osascript", "-e", SAVE_ATTACHMENTS, account.clone(), mailbox_path.clone(), "${rowid}", dest_dir.clone()])
+    start(["/usr/bin/osascript", "-e", SAVE_ATTACHMENTS, "--", account.clone(), mailbox_path.clone(), "${rowid}", dest_dir.clone()])
 }
 
 /// Where Mail saves the copies of files that applemaild asked it to download.
@@ -161,6 +161,7 @@ set rowId to (item 3 of argv) as integer
 set how to item 4 of argv
 set destPath to item 5 of argv
 if application "Mail" is not running then error "Mail is not running" number 1020
+my askFirst()
 tell application "Mail"
 set box to mailbox boxPath of account id accountId
 set msg to first message of box whose id is rowId
@@ -179,11 +180,39 @@ error "unknown change" number 1010
 end if
 end tell
 return "ok"
-end run"#
+end run
 
-/// Sends one message through one of Mail's own accounts. Arguments: sender, to, cc, bcc (each
-/// list separated by commas), subject, body. The sender must be an address of an account that is
-/// switched on in Mail: Mail would otherwise send from its default account without a word.
+on askFirst()
+try
+with timeout of 8 seconds
+tell application "Mail" to count accounts
+end timeout
+on error number n
+if n is -1712 then error "Mail does not answer" number 1021
+end try
+end askFirst"#
+
+/// Sends one message through one of Mail's own accounts. Arguments: sender; to, cc and bcc
+/// (each a recipient a line, as name, tab, address); subject; body; how (`new`, `reply` or
+/// `forward`); for the last two the account id, mailbox path and row id of the message that is
+/// answered or passed on; the files to attach (a path a line).
+///
+/// The sender must be an address of an account that is switched on in Mail: Mail would otherwise
+/// send from its default account without a word. A reply or a forward is Mail's own, so it
+/// carries the headers that keep the conversation together and Mail marks the message as
+/// answered or forwarded. What Mail fills in by itself does not go out: its recipients are taken
+/// off (from the unsent message; that is the only thing ever removed here) and its text is
+/// replaced, so the mail has the draft's recipients, text and files and nothing else. The
+/// recipients are counted before sending. Everything that can be checked is checked before Mail
+/// makes the message, because one that fails afterwards stays in Mail's Drafts.
+///
+/// A reply or a forward is made without a window. A new message cannot be: one that is made
+/// without a window is never let go by Mail, which then saves it to Drafts again after it was
+/// sent, about every second time (`docs/findings.md`). Either way Mail has a window of the
+/// message on the screen for about half a second while it sends, behind the window of the
+/// program in front: no way of sending by script was found that does not. Both scripts first ask Mail something small with a short wait
+/// (`askFirst`): a Mail that answers no script any more is then told apart, before anything is
+/// made, from a send that got lost on the way.
 pub const SEND_MAIL: str = r#"on run argv
 set senderAddr to item 1 of argv
 set toList to item 2 of argv
@@ -191,44 +220,111 @@ set ccList to item 3 of argv
 set bccList to item 4 of argv
 set subjectText to item 5 of argv
 set bodyText to item 6 of argv
+set how to item 7 of argv
+set accountId to item 8 of argv
+set boxPath to item 9 of argv
+set rowId to item 10 of argv
+set fileList to item 11 of argv
 if application "Mail" is not running then error "Mail is not running" number 1020
+my askFirst()
 tell application "Mail"
 set known to false
+set fullName to ""
 repeat with acc in accounts
 try
-if (enabled of acc) and ((email addresses of acc) contains senderAddr) then set known to true
+if (enabled of acc) and ((email addresses of acc) contains senderAddr) then
+if not known then set fullName to (full name of acc) as text
+set known to true
+end if
 end try
 end repeat
 if not known then error "no account has this address" number 1001
-set msg to make new outgoing message with properties {subject:subjectText, content:bodyText, visible:false}
-set sender of msg to senderAddr
-if (sender of msg) does not contain senderAddr then error "the sender was not taken" number 1002
-tell msg
-repeat with a in my splitAddrs(toList)
-set addr to (contents of a) as text
-if addr is not "" then make new to recipient at end of to recipients with properties {address:addr}
+if how is "new" then
+set outMsg to make new outgoing message with properties {subject:subjectText, content:bodyText, visible:true}
+else
+try
+set box to mailbox boxPath of account id accountId
+set orig to first message of box whose id is (rowId as integer)
+on error
+error "the message is not there" number 1006
+end try
+if how is "reply" then
+set outMsg to reply orig opening window false
+else
+set outMsg to forward orig opening window false
+end if
+if outMsg is missing value then error "Mail made no message" number 1004
+delete every to recipient of outMsg
+delete every cc recipient of outMsg
+delete every bcc recipient of outMsg
+set subject of outMsg to subjectText
+set content of outMsg to bodyText
+end if
+if fullName is "" then
+set sender of outMsg to senderAddr
+else
+set sender of outMsg to fullName & " <" & senderAddr & ">"
+end if
+if (sender of outMsg) does not contain senderAddr then error "the sender was not taken" number 1002
+set wanted to 0
+tell outMsg
+repeat with p in my splitOn(toList, linefeed)
+set pair to my splitOn((contents of p) as text, tab)
+if (count of pair) is 2 then
+make new to recipient at end of to recipients with properties {name:(item 1 of pair), address:(item 2 of pair)}
+set wanted to wanted + 1
+end if
 end repeat
-repeat with a in my splitAddrs(ccList)
-set addr to (contents of a) as text
-if addr is not "" then make new cc recipient at end of cc recipients with properties {address:addr}
+repeat with p in my splitOn(ccList, linefeed)
+set pair to my splitOn((contents of p) as text, tab)
+if (count of pair) is 2 then
+make new cc recipient at end of cc recipients with properties {name:(item 1 of pair), address:(item 2 of pair)}
+set wanted to wanted + 1
+end if
 end repeat
-repeat with a in my splitAddrs(bccList)
-set addr to (contents of a) as text
-if addr is not "" then make new bcc recipient at end of bcc recipients with properties {address:addr}
+repeat with p in my splitOn(bccList, linefeed)
+set pair to my splitOn((contents of p) as text, tab)
+if (count of pair) is 2 then
+make new bcc recipient at end of bcc recipients with properties {name:(item 1 of pair), address:(item 2 of pair)}
+set wanted to wanted + 1
+end if
 end repeat
 end tell
-if not (send msg) then error "not sent" number 1003
+set got to (count of to recipients of outMsg) + (count of cc recipients of outMsg) + (count of bcc recipients of outMsg)
+if got is not wanted then error "the recipients are not the draft's" number 1005
+repeat with f in my splitOn(fileList, linefeed)
+set filePath to (contents of f) as text
+if filePath is not "" then
+set theFile to my fileAt(filePath)
+tell content of outMsg to make new attachment with properties {file name:theFile} at after last paragraph
+end if
+end repeat
+if not (send outMsg) then error "not sent" number 1003
 end tell
 return "ok"
 end run
 
-on splitAddrs(addrList)
+on askFirst()
+try
+with timeout of 8 seconds
+tell application "Mail" to count accounts
+end timeout
+on error number n
+if n is -1712 then error "Mail does not answer" number 1021
+end try
+end askFirst
+
+on fileAt(filePath)
+return POSIX file filePath
+end fileAt
+
+on splitOn(theText, delim)
 set oldDelims to AppleScript's text item delimiters
-set AppleScript's text item delimiters to ","
-set parts to text items of addrList
+set AppleScript's text item delimiters to delim
+set parts to text items of theText
 set AppleScript's text item delimiters to oldDelims
 return parts
-end splitAddrs"#
+end splitOn"#
 
 /// The number AppleScript ends an error with, as in `execution error: ... (-1728)`; 0 when there
 /// is none. The words before it can name a mailbox or an address, so only the number is kept.
@@ -248,7 +344,11 @@ pub fn script_error_text(n: i64) -> str {
     if n == 1001 { return "no account that is switched on in Mail has the address in from" }
     if n == 1002 { return "Mail did not take the address in from as the sender; nothing was sent" }
     if n == 1003 { return "Mail did not send the message" }
+    if n == 1004 { return "Mail could not start a reply to this message; nothing was sent" }
+    if n == 1005 { return "Mail did not take the recipients as the draft has them; nothing was sent" }
+    if n == 1006 { return "Mail does not have the message this draft answers (any more); nothing was sent" }
     if n == 1020 { return "Mail is not running; open it, or start applemaild with --keep-mail-running" }
+    if n == 1021 { return "Mail does not answer scripts; quit Mail and open it again. Nothing was sent or changed" }
     if no_such_row(n) { return "Mail does not have this message or mailbox (any more)" }
     if n == -1743 { return "this program is not allowed to control Mail: System Settings, Privacy & Security, Automation" }
     if n == 0 { return "Mail refused the change" }
@@ -265,11 +365,18 @@ pub fn no_such_row(n: i64) -> bool {
 /// Runs one of the scripts above with its arguments, and says how it went: `done`, `failed`
 /// (with why, and AppleScript's number for it) or `unknown`. `unknown` means Mail may or may not
 /// have done it: a script that ran out of time is never run again by itself.
+/// What `osascript` is started with for a script and what the script is given. The `--` ends
+/// the options: without it a value that starts with `-`, and a draft's sender or a recipient's
+/// name may, would be read as an option, and `-e` as one more line of script.
+pub fn script_words(script: str, args: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = ["-e".clone(), script.clone(), "--".clone()]
+    for a in args { words.push(a.clone()) }
+    words
+}
+
 pub fn run_mail_script(script: str, args: Vec<str>) -> (str, str, i64) needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/osascript")
-    cmd.args.push("-e")
-    cmd.args.push(script.clone())
-    for a in args { cmd.args.push(a.clone()) }
+    for w in script_words(script, args) { cmd.args.push(w.clone()) }
     cmd.timeout_ns = 30000000000
     let late = "Mail did not answer in time; look in Mail before trying again"
     let output: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {

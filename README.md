@@ -64,8 +64,8 @@ Claude Code:
 claude mcp add --transport http applemaild http://127.0.0.1:8025/mcp --header "$AUTH"
 ```
 
-A read token is enough for reads. Make stronger tokens when you need them (then restart the
-server so it reads them):
+A read token is enough for reads. Make stronger tokens when you need them; a running server
+picks them up within seconds:
 
 ```sh
 out/applemaild token --scope actions   # reversible actions + drafts (MCP included)
@@ -76,9 +76,11 @@ Sending from MCP also requires starting the server with `--dangerously-allow-mcp
 with a send token can then mail anyone without a human in between. Off by default; keep it off
 unless you mean it.
 
-Changes and sending go through Mail.app's scripting, which has limits of its own: on Gmail
-accounts a message cannot be archived, and the plain-text part of a sent mail has `> ` before
-every line (readers that show HTML show it as written). Both are in
+A draft is a new message, a reply or a forward, with recipients by name and with files, and
+goes out exactly as it stands when you send it. Changes and sending go through Mail.app's
+scripting, which has limits of its own: on Gmail accounts a message cannot be archived, the
+text is plain, and the plain-text part of a sent mail has `> ` before every line (readers that
+show HTML show it as written). Both are in
 [docs/api.md](docs/api.md), with how they were measured in [docs/findings.md](docs/findings.md).
 
 All routes, filters and tools: [docs/api.md](docs/api.md).
@@ -103,6 +105,7 @@ Start with [AGENTS.md](AGENTS.md), for people too. Then:
 [architecture](docs/architecture.md) ·
 [Mail's store](docs/mail-store.md) ·
 [measurements](docs/findings.md) ·
+[when something is wrong](docs/troubleshooting.md) ·
 [search](docs/search-engines.md) ·
 [testing](docs/testing.md) ·
 [benchmarks](bench/README.md)

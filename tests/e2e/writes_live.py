@@ -4,23 +4,26 @@
 
 This is the only test that lets applemaild ask Mail.app to change anything, so it is not part
 of `just all`, and it does nothing without `--account`. It touches that account only: it marks,
-flags and moves one message there (the oldest in its inbox) and puts it back, and it sends one
-mail from that address to that same address. On a Gmail account it takes a little over three
-minutes, because a message that was in Trash must rest before it goes back into the inbox. Every message is checked to be in the account
-before it is touched. Use an account whose mail does not matter.
+flags and moves one message there (the oldest in its inbox) and puts it back, and it sends
+three mails from that address to that same address: a new one with a file, a reply to it and a
+forward of it. On a Gmail account it takes five to ten minutes: a message that was in Trash
+must rest before it goes back into the inbox, and a mail it sent is only looked at once Gmail
+has filed it. Every message is checked to be in the account before it is touched, and every
+draft to go to that address and nowhere else before it is sent. Use an account whose mail does
+not matter.
 
 It starts a server of its own on a free port, with a folder of its own for tokens and drafts,
 so the server you run is not disturbed. Prints ids, counts and timings only.
 """
-import argparse, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, shutil, subprocess, sys, tempfile, time, urllib.parse
 sys.path.insert(0, os.path.dirname(__file__))
-from client import Server, Checks
+from client import Server, Checks, EventStream
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", default="out/applemaild")
 p.add_argument("--port", default="0")
 p.add_argument("--account", default="", help="the address of the one account this test may change and send from")
-p.add_argument("--no-send", action="store_true", help="leave out the mail it sends to itself")
+p.add_argument("--no-send", action="store_true", help="leave out the mails it sends to itself")
 p.add_argument("--settle", type=int, default=0, help="seconds to wait at the end before looking once more: Mail corrects a move that Gmail did not take minutes later (240 shows it)")
 a = p.parse_args()
 if "@" not in a.account:
@@ -193,40 +196,158 @@ try:
     c.eq("a sender Mail does not have: the job fails", status, "failed")
     c.eq("and the draft says failed", request(f"/v1/drafts/{d['id']}")[1]["state"], "failed")
     c.eq("a failed draft can be deleted", request(f"/v1/drafts/{d['id']}", "DELETE")[0], 200)
+    # A sender and a name that start like an option of osascript are given to the script as
+    # they are: the job ends as for any sender Mail does not have. Were they read as options,
+    # `-e` would add a line to the script (here a comment) and the job would end differently.
+    plain_error = error
+    st, d = request("/v1/drafts", "POST", {"from": "-e--@example.invalid", "to": f"-e-- <{a.account}>", "subject": "applemaild: must not be sent", "body": "x"})
+    c.eq("a sender that starts with a dash is taken as a draft", st, 201)
+    status, error, _ = job(request(f"/v1/drafts/{d['id']}/send?confirm=1", "POST", {}, scope="send"))
+    c.eq("and is to Mail a sender it does not have, not a part of the script", (status, error), ("failed", plain_error))
+    c.eq("that draft can be deleted", request(f"/v1/drafts/{d['id']}", "DELETE")[0], 200)
 
     if not a.no_send:
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        subject = f"applemaild live test {stamp}"
-        lines = ["A test mail that applemaild sent to its own account.", "Second line, with letters beyond ASCII: árvíztűrő tükörfúrógép.", "Third line, with \"quotes\", a \\ and a comma."]
-        st, d = request("/v1/drafts", "POST", {"from": a.account, "to": a.account, "subject": subject, "body": "first words"})
-        did = d["id"]
-        st, d = request(f"/v1/drafts/{did}?rev=1", "PATCH", {"body": "\n".join(lines) + "\n"})
-        c.eq("the draft was changed", (st, d.get("revision")), (200, 2))
-        c.eq("an actions token cannot send it", code(request(f"/v1/drafts/{did}/send?confirm=2", "POST", {})), (403, "token_scope"))
-        c.eq("the revision before the change cannot send it", code(request(f"/v1/drafts/{did}/send?confirm=1", "POST", {}, scope="send")), (409, "stale"))
-        t0 = time.time()
-        sent = request(f"/v1/drafts/{did}/send?confirm=2", "POST", {}, scope="send", headers={"Idempotency-Key": stamp})
-        again = request(f"/v1/drafts/{did}/send?confirm=2", "POST", {}, scope="send", headers={"Idempotency-Key": stamp})
-        other = request(f"/v1/drafts/{did}/send?confirm=2", "POST", {}, scope="send", headers={"Idempotency-Key": "another"})
-        c.eq("send is queued", sent[0], 202)
-        c.eq("the same key again sends nothing new", (again[0], again[1].get("duplicate")), (200, True))
-        c.eq("another key cannot send it twice", code(other), (409, "not_sendable"))
-        status, error, s = job(sent)
-        c.eq("send: Mail took it", (status, error), ("done", ""))
-        c.eq("the draft says sent", request(f"/v1/drafts/{did}")[1]["state"], "sent")
-        c.eq("a sent draft cannot be changed", code(request(f"/v1/drafts/{did}", "PATCH", {"subject": "x"})), (409, "not_editable"))
-        c.eq("a sent draft cannot be sent again", code(request(f"/v1/drafts/{did}/send?confirm=2", "POST", {}, scope="send")), (409, "not_sendable"))
-        held, shown, new = until(lambda: [m for m in request(f"/v1/messages?account={account}&limit=500")[1]["messages"] if m["id"] not in known and m["subject"] == subject], lambda x: len(x) > 0, wait=90)
-        c.ok("the mail is in the account", held)
-        if held:
+        # Whatever happens in here, the message that was moved is put back afterwards.
+        try:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            all_mail = lambda: request(f"/v1/messages?account={account}&limit=500")[1]["messages"]
+            drafts_in_mail = lambda: sum(b["messages"] for b in request(f"/v1/mailboxes?account={account}")[1]["mailboxes"] if b["role"] == "drafts")
+            drafts_before = drafts_in_mail()
+            me_only = lambda v: v.lower().count("@") == 1 and a.account.lower() in v.lower()
+
+            # A mail that went out and has settled: not the copy Mail may leave in Drafts, and on
+            # Gmail filed under the inbox, which a mail to oneself is once Gmail has it.
+            there = lambda m: m["role"] != "drafts" and (not gmail or by_role["inbox"]["id"] in m.get("labels", []))
+
+            def arrived(subject, wait=300):
+                """The mail with this subject, once it has settled. Mail shows a mail it has sent
+                under one id first and under another when the server has filed it, and for a
+                moment under both: the answer is what has been there, unchanged, for 15 s."""
+                t0, last, since = time.time(), None, 0.0
+                while time.time() - t0 < wait:
+                    found = {m["id"]: m for m in all_mail() if m["id"] not in known and m["subject"] == subject and there(m)}
+                    if sorted(found) != last:
+                        last, since = sorted(found), time.time()
+                    if found and time.time() - since >= 15:
+                        return list(found.values())
+                    time.sleep(1)
+                return []
+
+            def file_bytes(mid, part, wait=60):
+                """A file of a message; Mail is asked to download it when it has not yet."""
+                t0 = time.time()
+                while True:
+                    st, _, out = srv.raw(f"/v1/messages/{mid}/files/{part}", headers={"Authorization": f"Bearer {tok['read']}"})
+                    if st != 202 or time.time() - t0 > wait:
+                        return out if st == 200 else None
+                    time.sleep(1)
+
+            def send(did, revision):
+                """Sends a draft that goes to the test account only; anything else stops the test."""
+                d = request(f"/v1/drafts/{did}")[1]
+                if not me_only(", ".join(x for x in (d["to"], d["cc"], d["bcc"]) if x)) or d["from"].lower() != a.account.lower():
+                    raise SystemExit("writes-live: a draft was about to go somewhere else than the test account. Stopped.")
+                return request(f"/v1/drafts/{did}/send?confirm={revision}", "POST", {}, scope="send")
+
+            # A new mail, to a recipient with a name, with two files.
+            events = EventStream(srv.port, tok["actions"])
+            subject = f"applemaild live test {stamp}"
+            lines = ["A test mail that applemaild sent to its own account.", "Second line, with letters beyond ASCII: árvíztűrő tükörfúrógép.", "Third line, with \"quotes\", a \\ and a comma."]
+            st, d = request("/v1/drafts", "POST", {"from": a.account, "to": f"\"Test, Applemaild\" <{a.account}>", "subject": subject, "body": "first words"})
+            did = d["id"]
+            st, d = request(f"/v1/drafts/{did}?rev=1", "PATCH", {"body": "\n".join(lines) + "\n"})
+            c.eq("the draft was changed", (st, d.get("revision")), (200, 2))
+            blob = bytes(range(256)) * 8
+            note = "a note that goes along\n".encode()
+            put = lambda name, raw: srv.raw(f"/v1/drafts/{did}/files?name=" + urllib.parse.quote(name), method="POST", body=raw, headers={"Authorization": f"Bearer {tok['actions']}"})[0]
+            c.eq("two files were added", (put("applemaild test.bin", blob), put("notes.txt", note)), (201, 201))
+            d = request(f"/v1/drafts/{did}")[1]
+            c.eq("the draft is at revision 4 with its files", (d["revision"], [(f["name"], f["size"]) for f in d["files"]]), (4, [("applemaild test.bin", len(blob)), ("notes.txt", len(note))]))
+            c.eq("an actions token cannot send it", code(request(f"/v1/drafts/{did}/send?confirm=4", "POST", {})), (403, "token_scope"))
+            c.eq("the revision before the files cannot send it", code(request(f"/v1/drafts/{did}/send?confirm=2", "POST", {}, scope="send")), (409, "stale"))
+            t0 = time.time()
+            sent = send(did, 4)
+            again = request(f"/v1/drafts/{did}/send?confirm=4", "POST", {}, scope="send", headers={"Idempotency-Key": "another"})
+            c.eq("send is queued", sent[0], 202)
+            c.eq("it cannot be sent a second time", code(again), (409, "not_sendable"))
+            status, error, s = job(sent)
+            c.eq("send: Mail took it", (status, error), ("done", ""))
+            told = [events.wait("job", {"id": sent[1].get("job"), "status": x}, 5) is not None for x in ("queued", "running", "done")]
+            c.eq("the job was told on the event stream as queued, running and done", told, [True, True, True])
+            c.ok("and the draft as sending and sent", events.wait("draft", {"id": did, "state": "sending"}) is not None and events.wait("draft", {"id": did, "state": "sent"}) is not None)
+            d = request(f"/v1/drafts/{did}")[1]
+            c.eq("the draft says sent, and still which files went", (d["state"], len(d["files"])), ("sent", 2))
+            c.eq("the bytes of its files are not kept after sending", code(request(f"/v1/drafts/{did}/files/{d['files'][0]['id']}")), (404, "no_file"))
+            c.eq("a sent draft cannot be changed", code(request(f"/v1/drafts/{did}", "PATCH", {"subject": "x"})), (409, "not_editable"))
+            c.eq("a sent draft cannot be sent again", code(request(f"/v1/drafts/{did}/send?confirm=4", "POST", {}, scope="send")), (409, "not_sendable"))
+            new = arrived(subject)
             c.eq("exactly one mail went out", len(new), 1)
-            m = message(new[0]["id"])
-            c.ok("it is from the test account", a.account.lower() in json.dumps(m["from"]).lower())
-            c.ok("it is to the test account, and to nobody else", a.account.lower() in json.dumps(m["to"]).lower() and json.dumps(m["to"]).count("@") == 1, str(json.dumps(m["to"]).count("@")))
-            text = m.get("text", "")
-            c.ok("every line that was written arrived", all(line in text for line in lines))
-            print(f"  Mail took the mail in {s:.1f} s; it was in the account {time.time() - t0:.0f} s after send was asked")
-        c.eq("only that one mail is new", len(listed() - known), 1 if held else 0)
+            first_mail = None
+            if len(new) == 1:
+                first_mail = m = message(new[0]["id"])
+                c.ok("it is from the test account", a.account.lower() == m["from"].get("address", "").lower())
+                c.eq("it is to the test account under the name that was given, and to nobody else", [(x.get("name"), x.get("address", "").lower()) for x in m.get("to", [])] + m.get("cc", []), [("Test, Applemaild", a.account.lower())])
+                c.ok("every line that was written arrived", all(line in m.get("text", "") for line in lines))
+                files = {f["name"]: f for f in m["files"] if not f["inline"]}
+                c.eq("both files arrived under their names", sorted(files), ["applemaild test.bin", "notes.txt"])
+                if "applemaild test.bin" in files:
+                    c.ok("and byte for byte", file_bytes(m["id"], files["applemaild test.bin"]["part"]) == blob)
+                print(f"  Mail took the mail in {s:.1f} s; Gmail had filed it {time.time() - t0:.0f} s after send was asked; the sender {'has' if m['from'].get('name') else 'has no'} name")
+
+            # A reply to it: Mail's own, so the two are one conversation, and the first is answered.
+            if first_mail:
+                st, d = request("/v1/drafts", "POST", {"kind": "reply", "message": first_mail["id"], "body": "The answer."})
+                c.eq("reply: the draft is made from the message", (st, d.get("kind"), d.get("from", "").lower(), d.get("subject")), (201, "reply", a.account.lower(), "Re: " + subject))
+                c.ok("reply: to the test account, as the message was", me_only(d.get("to", "")) and d.get("cc") == "", "")
+                c.ok("reply: with the message quoted under the answer", d["body"].startswith("The answer.\n\nOn ") and ("> " + lines[0]) in d["body"])
+                rid = d["id"]
+                reply_subject = f"Re: applemaild live reply {stamp}"
+                st, d = request(f"/v1/drafts/{rid}", "PATCH", {"subject": reply_subject})
+                status, error, s = job(send(rid, d["revision"]))
+                c.eq("reply: Mail took it", (status, error), ("done", ""))
+                new = arrived(reply_subject)
+                c.eq("reply: exactly one mail went out", len(new), 1)
+                if len(new) == 1:
+                    m = message(new[0]["id"])
+                    c.eq("reply: it answers the first mail", (m.get("in_reply_to"), first_mail["message_id"] in m.get("references", [])), (first_mail["message_id"], True))
+                    c.eq("reply: to the test account and nobody else", [x.get("address", "").lower() for x in m.get("to", []) + m.get("cc", [])], [a.account.lower()])
+                    c.ok("reply: the answer arrived", "The answer." in m.get("text", ""))
+                    held, _, _ = until(lambda: message(first_mail["id"]), lambda x: x is not None and x["answered"], wait=30)
+                    c.ok("reply: Mail marks the first mail as answered", held)
+                    held, _, _ = until(lambda: (message(first_mail["id"]), message(m["id"])), lambda x: x[0] is not None and x[1] is not None and x[0]["conversation"] == x[1]["conversation"], wait=60)
+                    c.ok("reply: the two are one conversation", held)
+
+            # A forward of it: the files go along, and the first is marked as forwarded.
+            if first_mail:
+                st, d = request("/v1/drafts", "POST", {"kind": "forward", "message": first_mail["id"], "to": a.account, "body": "Passing this on."})
+                forward_subject = f"Fwd: applemaild live forward {stamp}"
+                c.eq("forward: the draft is made from the message", (st, d.get("kind"), d.get("subject")), (201, "forward", "Fwd: " + subject))
+                c.eq("forward: with the files of the message", (sorted((f["name"], f["size"]) for f in d.get("files", [])), d.get("not_copied")), ([("applemaild test.bin", len(blob)), ("notes.txt", len(note))], None))
+                c.ok("forward: and its text under mine", d["body"].startswith("Passing this on.\n\n---------- Forwarded message ----------\n") and lines[0] in d["body"])
+                fid = d["id"]
+                st, d = request(f"/v1/drafts/{fid}", "PATCH", {"subject": forward_subject})
+                status, error, s = job(send(fid, d["revision"]))
+                c.eq("forward: Mail took it", (status, error), ("done", ""))
+                new = arrived(forward_subject)
+                c.eq("forward: exactly one mail went out", len(new), 1)
+                if len(new) == 1:
+                    m = message(new[0]["id"])
+                    files = {f["name"]: f for f in m["files"] if not f["inline"]}
+                    c.eq("forward: the files arrived, each once", sorted((f["name"], f["size"]) for f in m["files"] if not f["inline"]), [("applemaild test.bin", len(blob)), ("notes.txt", len(note))])
+                    if "applemaild test.bin" in files:
+                        c.ok("forward: byte for byte", file_bytes(m["id"], files["applemaild test.bin"]["part"]) == blob)
+                    c.ok("forward: it names the first mail as where it comes from", first_mail["message_id"] in m.get("references", []))
+                    held, _, _ = until(lambda: message(first_mail["id"]), lambda x: x is not None and x["forwarded"], wait=30)
+                    c.ok("forward: Mail marks the first mail as forwarded", held)
+            events.close()
+            held, _, left = until(drafts_in_mail, lambda n: n == drafts_before, wait=60)
+            # Sent without a window, Mail saved about every second mail to Drafts afterwards
+            # (docs/findings.md); this is what tells if it does so again.
+            c.ok("nothing is left in Mail's Drafts", held, f"{left} now, {drafts_before} before")
+            went = {m["id"] for m in all_mail() if m["id"] not in known and there(m)}
+            c.eq("only those mails went out", len(went), 3 if first_mail else 0)
+        except Exception as e:
+            c.ok("the sending part ran to its end", False, f"{type(e).__name__} at line {e.__traceback__.tb_lineno}")
     if restored_at and was_in_inbox:
         rest = max(0, 185 - (time.time() - restored_at))
         print(f"  waiting {rest:.0f} s: a message out of Gmail's Trash rests 3 minutes before it is filed again")

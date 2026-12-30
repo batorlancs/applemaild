@@ -5,12 +5,18 @@ namespace applemaild
 // Every event is the same JSON as an answer of `/v1/changes`, so a client has one piece of code
 // for both. The first event comes at once: what the client missed since the revision it names,
 // or `reset`, which means "load your lists again". After that there is one event per revision.
+//
+// A client whose token may read drafts also gets `job` and `draft` events: how a queued change
+// or send stands, and that a draft was made, changed, sent or deleted. They are not kept: after
+// a break a client reads `/v1/drafts` again.
 
 /// The most changes one event lists. A client that is further behind loads its lists again.
 const EVENT_CHANGES: u64 = 2000
 
 /// Who listens to the changes, in the hub.
 const LISTENERS: str = "changes"
+/// Who also hears of jobs and drafts: the listeners whose token may read drafts.
+const WRITE_LISTENERS: str = "writes"
 
 /// The event that takes a client from revision `since` to now.
 pub fn event_since(st: State, since: i64) -> http.SseFrame {
@@ -34,13 +40,28 @@ layer Live(state: view std.sync.Shared<std.sync.Mutex<State>>): http.Exchange ne
         b.add_stream(.Get, "/v1/events", EVENTS)?
     }
 
+    /// The door, before the body of a request is read: a program without the token, or with one
+    /// too weak for the route, cannot make the server hold even one request in memory. `Api`
+    /// asks the door again for the level.
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match door_says(state, req) {
+            .Some(no) => .Reply(turned_away(no)),
+            .None => .Proceed,
+        }
+    }
+
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         // `Api` answers what the door refuses, for this route like for the others.
         if req.route_id() != EVENTS || http.unmatched_response(req) is .Some(_) || door_says(state, req) is .Some(_) { return .Reply(http.App.handle(mut req)) }
         let since = client_revision(req.header("last-event-id"), req.query())
+        let level: u8 = match admitted(state, req) {
+            .Ok(l) => l,
+            .Err(_) => 0,
+        }
         let first = std.sync.Shared.with_mutex(state, { mut st => st.requests += 1; event_since(st, since) })
         // Requests and ticks run on one thread, so nothing can happen between these two.
         let _ = http.SseHub.subscribe(meta.conn_id, LISTENERS)
+        if level >= level_for(DRAFTS) { let _ = http.SseHub.subscribe(meta.conn_id, WRITE_LISTENERS) }
         let _ = http.SseHub.push_to(meta.conn_id, first)
         // A comment every 15 s shows both sides that the other is still there.
         .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { max_queue_bytes: 1048576, heartbeat_ms: 15000, write_timeout_ms: 30000 } }
@@ -52,6 +73,7 @@ layer Tick(state: view std.sync.Shared<std.sync.Mutex<State>>, bench: view std.s
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let news = std.sync.Shared.with_mutex(state, { mut st =>
             let now = std.perf.now_ns()
+            st.keep_tokens(now)
             st.keep_fresh(now)
             st.follow_store(now)
             let changed = st.refresh(now)
@@ -63,9 +85,15 @@ layer Tick(state: view std.sync.Shared<std.sync.Mutex<State>>, bench: view std.s
                 frame = .Some(event_since(st, st.told.to_i64()))
                 st.told = st.revision
             }
-            frame
+            // The id stays the revision, so a client that comes back names the right one.
+            let about_writes: Vec<http.SseFrame> = []
+            for n in st.writes.news { about_writes.push(http.SseFrame { event: n.event.clone(), id: "${st.revision}", data: n.data.clone() }) }
+            st.writes.news = []
+            (frame, about_writes)
         })
-        if news is .Some(f) { let _ = http.SseHub.publish(LISTENERS, f) }
+        let (changed, about_writes) = news
+        if changed is .Some(f) { let _ = http.SseHub.publish(LISTENERS, f) }
+        for f in about_writes { let _ = http.SseHub.publish(WRITE_LISTENERS, f) }
         .Continue
     }
 }

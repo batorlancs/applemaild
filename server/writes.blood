@@ -4,21 +4,30 @@ namespace applemaild
 // applemaild's own store. Actions and sending are asked of Mail.app (`server/mailapp.blood`), one
 // at a time and in order, on a worker thread: a request only queues a job and answers at once.
 
-/// One job a client can ask about.
+/// One job a client can ask about: a `send` of a draft, or an `action` on a message.
 pub struct WriteJob {
     id: u64
     kind: str
     status: str
     error: str
+    draft: i64
+    message: str
+    action: str
 }
 
-/// Work for the worker thread. A send carries the script's arguments and its draft. An action
-/// carries what was asked, by the message's lasting id: Mail gives a message a new row number
-/// when it moves, so the row is looked up when the action's turn comes, not when it was asked.
+/// Something the listeners of `/v1/events` who may see drafts are told: `event` is `job` or
+/// `draft`, `data` its JSON. The server's tick sends it on (`server/live.blood`).
+pub struct News {
+    event: str
+    data: str
+}
+
+/// Work for the worker thread. A send carries its draft, which cannot change while it waits. An
+/// action carries what was asked, by the message's lasting id: Mail gives a message a new row
+/// number when it moves, so the row is looked up when the work's turn comes, not when it was asked.
 pub struct Work {
     job: u64
     kind: str
-    args: Vec<str>
     draft: i64
     message: u64
     action: str
@@ -38,6 +47,7 @@ pub struct WriteState {
     next: u64
     stop: bool
     restored: Vec<Restored>
+    news: Vec<News>
 }
 
 /// How long a message that came out of Gmail's Trash must rest before it can be filed in a
@@ -67,35 +77,84 @@ pub fn note_restored(mut ws: WriteState, message: u64, now_ns: u64) {
 pub const QUEUE_CAP: u64 = 200
 /// The most jobs that are remembered; the oldest finished ones are forgotten first.
 pub const JOBS_KEPT: u64 = 500
+/// The most news that waits for the next tick, which comes five times a second.
+const NEWS_KEPT: u64 = 1000
+/// The most files one draft takes, and the most bytes they may be together: what mail servers
+/// commonly take.
+pub const FILES_MOST: u64 = 50
+pub const FILES_CAP: u64 = 26214400
+/// The most of a message's text that is put under a reply or a forward.
+const QUOTE_CAP: u64 = 200000
+/// The longest text of a draft. Mail is given it as an argument of a command, and macOS takes
+/// 1 MiB for all arguments of one command together.
+pub const BODY_CAP: u64 = 524288
+/// The longest line of a draft: its subject, and each of its lists of recipients.
+pub const LINE_CAP: u64 = 4096
 
 pub fn no_writes() -> WriteState {
-    WriteState { jobs: [], queue: [], next: 1, stop: false, restored: [] }
+    WriteState { jobs: [], queue: [], next: 1, stop: false, restored: [], news: [] }
+}
+
+fn tell(mut ws: WriteState, event: str, move o: std.bytes.Bytes) {
+    finish(mut o)
+    // The tick takes the news away; should it ever not, the oldest half goes.
+    if ws.news.len() >= NEWS_KEPT { ws.news = ws.news.slice(ws.news.len() / 2, ws.news.len()) }
+    ws.news.push(News { event: event.clone(), data: std.bytes.Bytes.into_str_lossy(move o) })
+}
+
+fn put_job(mut o: std.bytes.Bytes, j: WriteJob) {
+    o.push_byte('{')
+    j_num(mut o, "id", j.id)
+    j_str(mut o, "kind", j.kind)
+    j_str(mut o, "status", j.status)
+    j_str(mut o, "error", j.error)
+    if j.draft > 0 { j_int(mut o, "draft", j.draft) }
+    if j.message.len() > 0 {
+        j_str(mut o, "message", j.message)
+        j_str(mut o, "action", j.action)
+    }
+    close(mut o, '}')
+}
+
+/// Tells the listeners how a draft stands now: its number, revision and state, and no more.
+/// `deleted` is the state of one that is gone.
+pub fn tell_draft(mut ws: WriteState, id: i64, revision: i64, state: str) {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    j_int(mut o, "id", id)
+    j_int(mut o, "revision", revision)
+    j_str(mut o, "state", state)
+    close(mut o, '}')
+    tell(mut ws, "draft", move o)
 }
 
 fn waiting(status: str) -> bool {
     status == "queued" || status == "running"
 }
 
-fn new_job(mut ws: WriteState, kind: str) -> u64 {
+fn new_job(mut ws: WriteState, kind: str, draft: i64, message: str, action: str) -> u64 {
     while ws.jobs.len() >= JOBS_KEPT && !waiting(ws.jobs[0].status) {
         let gone = try { let _ = ws.jobs.remove(0)?; true } catch { _ => false }
         if !gone { break }
     }
     let id = ws.next
     ws.next += 1
-    ws.jobs.push(WriteJob { id, kind: kind.clone(), status: "queued", error: "" })
+    ws.jobs.push(WriteJob { id, kind: kind.clone(), status: "queued", error: "", draft, message: message.clone(), action: action.clone() })
+    let o = std.bytes.Bytes.new()
+    put_job(mut o, ws.jobs[ws.jobs.len() - 1])
+    tell(mut ws, "job", move o)
     id
 }
 
 pub fn enqueue_action(mut ws: WriteState, message: u64, action: str, mailbox: str) -> u64 {
-    let job = new_job(mut ws, "action")
-    ws.queue.push(Work { job, kind: "action", args: [], draft: 0, message, action: action.clone(), mailbox: mailbox.clone() })
+    let job = new_job(mut ws, "action", 0, key_text(message), action)
+    ws.queue.push(Work { job, kind: "action", draft: 0, message, action: action.clone(), mailbox: mailbox.clone() })
     job
 }
 
-pub fn enqueue_send(mut ws: WriteState, args: Vec<str>, draft: i64) -> u64 {
-    let job = new_job(mut ws, "send")
-    ws.queue.push(Work { job, kind: "send", args: args.clone(), draft, message: 0, action: "", mailbox: "" })
+pub fn enqueue_send(mut ws: WriteState, draft: i64) -> u64 {
+    let job = new_job(mut ws, "send", draft, "", "")
+    ws.queue.push(Work { job, kind: "send", draft, message: 0, action: "", mailbox: "" })
     job
 }
 
@@ -104,6 +163,9 @@ pub fn set_job(mut ws: WriteState, id: u64, status: str, error: str) {
         if ws.jobs[i].id == id {
             ws.jobs[i].status = status.clone()
             ws.jobs[i].error = error.clone()
+            let o = std.bytes.Bytes.new()
+            put_job(mut o, ws.jobs[i])
+            tell(mut ws, "job", move o)
         }
     }
 }
@@ -120,7 +182,14 @@ fn opt_text(c: std.json.Cursor, k: str) -> Option<str> {
     try { c.opt_str(k)? } catch { _ => .None }
 }
 
-fn put_draft(mut o: std.bytes.Bytes, d: Draft) {
+fn put_draft(mut o: std.bytes.Bytes, d: Draft, files: Vec<DraftFile>) {
+    let nothing: Vec<str> = []
+    put_draft_with(mut o, d, files, nothing)
+}
+
+/// A draft, and after it the names in `left`, when there are any: the files of the message
+/// that could not go along with a forward of it. Said once, in the answer that made the draft.
+fn put_draft_with(mut o: std.bytes.Bytes, d: Draft, files: Vec<DraftFile>, left: Vec<str>) {
     o.push_byte('{')
     j_int(mut o, "id", d.id)
     j_str(mut o, "from", d.sender)
@@ -134,12 +203,32 @@ fn put_draft(mut o: std.bytes.Bytes, d: Draft) {
     j_str(mut o, "error", d.error)
     j_int(mut o, "created", d.created)
     j_int(mut o, "updated", d.updated)
+    j_str(mut o, "kind", d.kind)
+    if d.about.len() > 0 { j_str(mut o, "message", d.about) }
+    open(mut o, "files", '[')
+    for f in files {
+        if f.draft != d.id { continue }
+        o.push_byte('{')
+        j_int(mut o, "id", f.id)
+        j_str(mut o, "name", f.name)
+        j_int(mut o, "size", f.size)
+        close(mut o, '}')
+    }
+    close(mut o, ']')
+    if left.len() > 0 {
+        open(mut o, "not_copied", '[')
+        for name in left {
+            std.json.push_str(mut o, name)
+            o.push_byte(',')
+        }
+        close(mut o, ']')
+    }
     close(mut o, '}')
 }
 
 fn one_line(v: str) -> bool {
     let b: [u8] = v
-    if b.len() > 4096 { return false }
+    if b.len() > LINE_CAP { return false }
     for c in b { if c < 32 || c == 127 { return false } }
     true
 }
@@ -157,22 +246,101 @@ pub fn one_address(v: str) -> bool {
     ats == 1 && b[0] != 64 && b[b.len() - 1] != 64
 }
 
-/// A list of addresses separated by commas, with the spaces around them taken off; `None` when
-/// one of them is not an address. An empty list is a list.
-pub fn address_list(v: str) -> Option<str> {
-    let out = std.bytes.Bytes.new()
-    for part in v.split(",") {
-        let one = part.trim().clone()
-        if one.len() == 0 { continue }
-        if !one_address(one) { return .None }
-        if out.len() > 0 { out.push_byte(44) }
-        out.push_str(one)
-    }
-    Option.Some(std.bytes.Bytes.into_str_lossy(move out))
+fn plain_name(v: str) -> bool {
+    let b: [u8] = v
+    if b.len() > 200 { return false }
+    // No line break, quote, bracket or backslash: nothing that could end the name early.
+    for c in b { if c < 32 || c == 127 || c == 34 || c == 60 || c == 62 || c == 92 { return false } }
+    true
 }
 
-fn draft_fields(body: [u8], base: Draft) -> Result<Draft, str> {
-    let d = Draft { id: base.id, sender: base.sender.clone(), to_addr: base.to_addr.clone(), cc: base.cc.clone(), bcc: base.bcc.clone(), subject: base.subject.clone(), body: base.body.clone(), revision: base.revision, state: base.state.clone(), error: base.error.clone(), send_key: base.send_key.clone(), created: base.created, updated: base.updated }
+fn without_quotes(v: str) -> str {
+    let b: [u8] = v
+    if b.len() >= 2 && b[0] == 34 && b[b.len() - 1] == 34 { return std.text.from_utf8_lossy(b[1..b.len() - 1]).trim().clone() }
+    v.clone()
+}
+
+/// One recipient: `ann@example.com`, `Ann Lee <ann@example.com>` or `"Lee, Ann" <ann@example.com>`.
+fn one_person(v: str) -> Option<mime.Addr> {
+    let b: [u8] = v
+    if b.len() == 0 { return .None }
+    if b[b.len() - 1] != 62 {
+        if !one_address(v) { return .None }
+        return Option.Some(mime.Addr { name: "", address: v.clone() })
+    }
+    let open = b.len() - 1
+    while open > 0 && b[open] != 60 { open -= 1 }
+    if b[open] != 60 { return .None }
+    let address = std.text.from_utf8_lossy(b[open + 1..b.len() - 1]).trim().clone()
+    let name = without_quotes(std.text.from_utf8_lossy(b[0..open]).trim())
+    if !one_address(address) || !plain_name(name) { return .None }
+    Option.Some(mime.Addr { name, address })
+}
+
+/// A list of recipients separated by commas, each an address or a name with its address in
+/// angle brackets; `None` when one of them is neither. A comma inside double quotes belongs to
+/// the name. An empty list is a list.
+pub fn recipients(v: str) -> Option<Vec<mime.Addr>> {
+    let out: Vec<mime.Addr> = []
+    let b: [u8] = v
+    let from: u64 = 0
+    let quoted = false
+    for i in 0..b.len() + 1 {
+        if i < b.len() && b[i] == 34 { quoted = !quoted }
+        if i < b.len() && (b[i] != 44 || quoted) { continue }
+        let one = std.text.from_utf8_lossy(b[from..i]).trim().clone()
+        from = i + 1
+        if one.len() == 0 { continue }
+        let .Some(p) = one_person(one) else { return .None }
+        out.push(p)
+    }
+    if quoted { return .None }
+    Option.Some(out)
+}
+
+/// The list as a draft shows it, and as `people` reads it again.
+pub fn recipients_text(list: Vec<mime.Addr>) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in list {
+        if out.len() > 0 { out.push_str(", ") }
+        if p.name.len() == 0 { out.push_str(p.address); continue }
+        let quote = p.name.contains(",")
+        if quote { out.push_byte(34) }
+        out.push_str(p.name)
+        if quote { out.push_byte(34) }
+        out.push_str(" <")
+        out.push_str(p.address)
+        out.push_byte(62)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The list as the script that sends takes it: a recipient a line, as name, tab, address.
+/// Neither can hold a tab or a line break, so a line is always one recipient.
+pub fn recipients_lines(list: Vec<mime.Addr>) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in list {
+        out.push_str(p.name)
+        out.push_byte(9)
+        out.push_str(p.address)
+        out.push_byte(10)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A draft with the same fields.
+fn same_draft(d: Draft) -> Draft {
+    Draft { id: d.id, sender: d.sender.clone(), to_addr: d.to_addr.clone(), cc: d.cc.clone(), bcc: d.bcc.clone(), subject: d.subject.clone(), body: d.body.clone(), revision: d.revision, state: d.state.clone(), error: d.error.clone(), send_key: d.send_key.clone(), created: d.created, updated: d.updated, kind: d.kind.clone(), about: d.about.clone() }
+}
+
+pub fn new_draft(now_s: i64) -> Draft {
+    Draft { id: 0, sender: "", to_addr: "", cc: "", bcc: "", subject: "", body: "", revision: 1, state: "draft", error: "", send_key: "", created: now_s, updated: now_s, kind: "new", about: "" }
+}
+
+/// A draft with what a request's JSON changes in it. `kind` and `message` say what a draft is
+/// when it is made, and are refused afterwards (`made` is false for a draft that exists).
+fn draft_fields(body: [u8], base: Draft, made: bool) -> Result<Draft, str> {
+    let d = same_draft(base)
     let c = std.json.Cursor.new(body)
     let kind = try { c.kind()? } catch { _ => return .Err("bad JSON") }
     if kind != .Object { return .Err("body must be a JSON object") }
@@ -182,19 +350,27 @@ fn draft_fields(body: [u8], base: Draft) -> Result<Draft, str> {
     if opt_text(c, "bcc") is .Some(v) { d.bcc = v }
     if opt_text(c, "subject") is .Some(v) { d.subject = v }
     if opt_text(c, "body") is .Some(v) { d.body = v }
+    let as_kind = opt_text(c, "kind")
+    let about = opt_text(c, "message")
+    if !made && (as_kind is .Some(_) || about is .Some(_)) { return .Err("kind and message are set when a draft is made and cannot be changed") }
+    if as_kind is .Some(v) { d.kind = v }
+    if about is .Some(v) { d.about = v }
+    if d.kind != "new" && d.kind != "reply" && d.kind != "reply_all" && d.kind != "forward" { return .Err("kind must be new, reply, reply_all or forward") }
+    if d.kind == "new" && d.about.len() > 0 { return .Err("message is only for a reply or a forward: set kind") }
+    if d.kind != "new" && d.about.len() == 0 { return .Err("a reply or a forward needs message: the id of the message it answers or passes on") }
     if !one_line(d.sender) || !one_line(d.to_addr) || !one_line(d.cc) || !one_line(d.bcc) || !one_line(d.subject) {
         return .Err("from, to, cc, bcc and subject must each be one line")
     }
-    if d.body.len() > 1048576 { return .Err("body is too long") }
+    if d.body.len() > BODY_CAP { return .Err("body is too long") }
     d.sender = d.sender.trim().clone()
     if d.sender.len() > 0 && !one_address(d.sender) { return .Err("from must be one address, like me@example.com") }
-    let lists = "to, cc and bcc must be addresses separated by commas, like a@example.com, b@example.com"
-    let .Some(to_addr) = address_list(d.to_addr) else { return .Err(lists) }
-    let .Some(cc) = address_list(d.cc) else { return .Err(lists) }
-    let .Some(bcc) = address_list(d.bcc) else { return .Err(lists) }
-    d.to_addr = to_addr
-    d.cc = cc
-    d.bcc = bcc
+    let lists = "to, cc and bcc must be recipients separated by commas, each an address or a name with its address: a@example.com, Ann Lee <ann@example.com>"
+    let .Some(to_addr) = recipients(d.to_addr) else { return .Err(lists) }
+    let .Some(cc) = recipients(d.cc) else { return .Err(lists) }
+    let .Some(bcc) = recipients(d.bcc) else { return .Err(lists) }
+    d.to_addr = recipients_text(to_addr)
+    d.cc = recipients_text(cc)
+    d.bcc = recipients_text(bcc)
     .Ok(d)
 }
 
@@ -310,80 +486,365 @@ fn action_route(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> u16 {
     202
 }
 
-fn drafts_route(mut st: State, route: u32, id: str, q: [u8], body: [u8], idem: str, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock } {
+/// A file of a message that goes along with a forward of it.
+struct Carried {
+    name: str
+    bytes: Vec<u8>
+}
+
+fn addr_at(s: Snapshot, a: u32) -> mime.Addr {
+    if a == NONE { return mime.Addr { name: "", address: "" } }
+    mime.Addr { name: s.addr_name[a.to_u64()].clone(), address: s.addr_mail[a.to_u64()].clone() }
+}
+
+/// The recipients of message `i` of one kind: 0 to, 1 cc.
+fn recipients_of(s: Snapshot, i: u64, kind: u64) -> Vec<mime.Addr> {
+    let out: Vec<mime.Addr> = []
+    for r in s.recip_from[i].to_u64()..s.recip_from[i + 1].to_u64() {
+        if s.recip_kind[r].to_u64() == kind { out.push(addr_at(s, s.recip_addr[r])) }
+    }
+    out
+}
+
+fn has_address(list: Vec<mime.Addr>, address: str) -> bool {
+    for p in list { if fold(p.address) == fold(address) { return true } }
+    false
+}
+
+/// Adds the people of `more` who are not in `list` or in `also` yet and are not `own`. An
+/// address Mail could not be given is left out, and a name it could misread is dropped.
+pub fn add_people(mut list: Vec<mime.Addr>, more: Vec<mime.Addr>, also: Vec<mime.Addr>, own: str) {
+    for p in more {
+        if !one_address(p.address) || fold(p.address) == fold(own) { continue }
+        if has_address(list, p.address) || has_address(also, p.address) { continue }
+        list.push(mime.Addr { name: if plain_name(p.name) { p.name.trim().clone() } else { "" }, address: p.address.clone() })
+    }
+}
+
+/// Who a reply goes to. To the sender, or to where the sender asks for replies; a reply to
+/// one's own message goes to the people it went to. `all` adds everyone else the message went
+/// to as cc, without oneself.
+pub fn reply_people(from: mime.Addr, reply_to: Vec<mime.Addr>, tos: Vec<mime.Addr>, ccs: Vec<mime.Addr>, own: str, all: bool) -> (Vec<mime.Addr>, Vec<mime.Addr>) {
+    let to_list: Vec<mime.Addr> = []
+    let cc_list: Vec<mime.Addr> = []
+    let nobody: Vec<mime.Addr> = []
+    let mine = own.len() > 0 && fold(from.address) == fold(own)
+    if mine {
+        // To the people it went to, oneself too when it went to oneself; a copy to oneself
+        // is not asked for again.
+        add_people(mut to_list, tos, nobody, "")
+        if all { add_people(mut cc_list, ccs, to_list, own) }
+        return (to_list, cc_list)
+    }
+    if reply_to.len() > 0 { add_people(mut to_list, reply_to, nobody, "") }
+    if to_list.len() == 0 { add_people(mut to_list, [mime.Addr { name: from.name.clone(), address: from.address.clone() }], nobody, "") }
+    if all {
+        add_people(mut cc_list, tos, to_list, own)
+        add_people(mut cc_list, ccs, to_list, own)
+    }
+    (to_list, cc_list)
+}
+
+/// The subject of a reply or a forward: the message's, with `Re: ` or `Fwd: ` before it unless
+/// it starts that way already.
+pub fn answer_subject(subject: str, forward: bool) -> str {
+    let low = fold(subject.trim())
+    if forward {
+        if low.starts_with("fwd:") || low.starts_with("fw:") { return subject.trim().clone() }
+        return "Fwd: ${subject.trim()}"
+    }
+    if low.starts_with("re:") { return subject.trim().clone() }
+    "Re: ${subject.trim()}"
+}
+
+fn who(p: mime.Addr) -> str {
+    if p.name.len() == 0 { return p.address.clone() }
+    "${p.name} <${p.address}>"
+}
+
+fn who_all(list: Vec<mime.Addr>) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in list {
+        if out.len() > 0 { out.push_str(", ") }
+        out.push_str(who(p))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The day of a time in Unix seconds, as `2026-12-30` (UTC: the hour would need a time zone).
+fn day_of(secs: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(std.num.clamp(secs / 86400, 0, 1000000)))
+}
+
+/// What goes under the text of a reply: who wrote the message and when, and its text with `> `
+/// before every line.
+pub fn reply_quote(from: mime.Addr, secs: i64, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n\nOn ${day_of(secs)}, ${who(from)} wrote:\n")
+    for line in text.trim().split("\n") {
+        let clean = line.trim_end()
+        out.push_str(if clean.len() == 0 { ">" } else { "> " })
+        out.push_str(clean)
+        out.push_byte(10)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// What goes under the text of a forward: the message's own lines of who, when and what, and
+/// its text as it is.
+pub fn forward_quote(from: mime.Addr, tos: Vec<mime.Addr>, ccs: Vec<mime.Addr>, secs: i64, subject: str, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n\n---------- Forwarded message ----------\n")
+    out.push_str("From: ${who(from)}\nDate: ${day_of(secs)}\nSubject: ${subject}\n")
+    if tos.len() > 0 { out.push_str("To: ${who_all(tos)}\n") }
+    if ccs.len() > 0 { out.push_str("Cc: ${who_all(ccs)}\n") }
+    out.push_byte(10)
+    out.push_str(text.trim())
+    out.push_byte(10)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The list as text, without the last people when it would be longer than a list may be: what
+/// the server fills in must be something the client can send back.
+pub fn recipients_that_fit(list: Vec<mime.Addr>) -> str {
+    let kept: Vec<mime.Addr> = []
+    let text = ""
+    for p in list {
+        kept.push(mime.Addr { name: p.name.clone(), address: p.address.clone() })
+        let longer = recipients_text(kept)
+        if longer.len() > LINE_CAP { break }
+        text = longer
+    }
+    text
+}
+
+/// Fills in what a reply or a forward was not given, from message `i`: the account to send
+/// from, who it goes to, the subject, and under the draft's own text the message's (unless
+/// `quote` is false). For a forward it also collects the message's files into `carried`, and
+/// into `left` the names of those that are not on this Mac or would be too much.
+fn fill_from_message(cfg: Config, s: Snapshot, i: u64, body: [u8], mut d: Draft, mut carried: Vec<Carried>, mut left: Vec<str>) needs { std.sys.Fs } {
+    let c = std.json.Cursor.new(body)
+    let home = s.mailboxes[s.mailbox[i].to_u64()]
+    let own = s.accounts[home.account].address.clone()
+    let forward = d.kind == "forward"
+    let from = addr_at(s, s.sender[i])
+    let tos = recipients_of(s, i, 0)
+    let ccs = recipients_of(s, i, 1)
+    let subject = s.subject_of(i)
+    if opt_text(c, "from") is .None && one_address(own) { d.sender = own.clone() }
+    if opt_text(c, "subject") is .None && one_line(subject) {
+        let answer = answer_subject(subject, forward)
+        d.subject = if answer.len() > LINE_CAP { answer[0..answer.floor_char_boundary(LINE_CAP)].clone() } else { answer }
+    }
+    let quote = (try { c.opt_bool("quote")? } catch { _ => .None }) ?? true
+    let opened = open_message(cfg.mail_root, s, i)
+    let reply_to: Vec<mime.Addr> = []
+    let text = ""
+    if opened is .Some(m) {
+        let src: [u8] = m.file.view_range(m.from, m.to)
+        let msg = mime.parse(src)
+        for p in msg.reply_to { reply_to.push(mime.Addr { name: p.name.clone(), address: p.address.clone() }) }
+        if quote {
+            let (read, _) = readable_text(src, msg, true)
+            text = if read.len() > QUOTE_CAP { read[0..read.floor_char_boundary(QUOTE_CAP)].clone() } else { read }
+        }
+        if forward {
+            let total: u64 = 0
+            for f in files_of(msg) {
+                let p = msg.parts[f.part]
+                // What the message shows in its own text, and what is inside a message it
+                // carries, are not its attachments.
+                if f.inside.len() > 0 || is_inline(p) { continue }
+                let name = if p.name.len() > 0 { p.name.clone() } else { "part-${p.number}" }
+                let bytes: Option<Vec<u8>> = .None
+                if !p.cut_out {
+                    if !m.cut { bytes = Option.Some(mime.body_bytes(src, p)) }
+                } else {
+                    let found: Option<str> = if stored_attachment(m.at.attachments, p.number) is .Some(path) { Option.Some(path) } else { fetched_copy(cfg.data_dir, s.key[i], p.name) }
+                    if found is .Some(path) {
+                        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => std.u64.MAX }
+                        if size <= FILES_CAP { bytes = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+                    }
+                }
+                let fits = if bytes is .Some(b) { b.len() > 0 && total + b.len() <= FILES_CAP && carried.len() < FILES_MOST && file_name(name).len() > 0 } else { false }
+                if !fits { left.push(name); continue }
+                if bytes is .Some(b) {
+                    total += b.len()
+                    carried.push(Carried { name: file_name(name), bytes: b })
+                }
+            }
+        }
+    }
+    if !forward {
+        // A message in Sent is one's own, also when it was sent from an address of the account
+        // that is not its login.
+        let me = if home.role == "sent" && one_address(from.address) { from.address.clone() } else { own.clone() }
+        let (to_list, cc_list) = reply_people(from, reply_to, tos, ccs, me, d.kind == "reply_all")
+        if opt_text(c, "to") is .None { d.to_addr = recipients_that_fit(to_list) }
+        if opt_text(c, "cc") is .None { d.cc = recipients_that_fit(cc_list) }
+    }
+    if quote && opened is .Some(_) {
+        let secs = if s.sent[i] > 0 { s.sent[i] } else { s.received[i] }
+        let under = if forward { forward_quote(from, tos, ccs, secs, subject, text) } else { reply_quote(from, secs, text) }
+        if d.body.len() + under.len() <= BODY_CAP { d.body = "${d.body}${under}" }
+    }
+}
+
+/// The name a file of a draft is kept and sent under, or "" for a name that cannot be one: empty,
+/// too long, with a line break or another control character in it. What means something in a
+/// path is replaced (`safe_name`).
+pub fn file_name(name: str) -> str {
+    let b: [u8] = name.trim()
+    if b.len() == 0 || b.len() > 200 { return "" }
+    for c in b { if c < 32 || c == 127 { return "" } }
+    safe_name(name.trim())
+}
+
+/// Answers with the draft as it stands, and tells the listeners that it changed.
+fn show_draft(mut st: State, id: i64, left: Vec<str>, mut o: std.bytes.Bytes) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let .Some(d) = draft_get(st.cfg.data_dir, id) else { return false }
+    put_draft_with(mut o, d, draft_files(st.cfg.data_dir, id), left)
+    tell_draft(mut st.writes, d.id, d.revision, d.state)
+    true
+}
+
+fn open_draft(d: Draft) -> bool {
+    d.state == "draft" || d.state == "failed"
+}
+
+/// False when the request names a revision and the draft is at another.
+fn at_revision(q: [u8], d: Draft) -> bool {
+    if query_value(q, "rev") is .Some(v) { return (std.num.parse_i64(v) ?? -1) == d.revision }
+    true
+}
+
+fn drafts_route(mut st: State, route: u32, id: str, part: str, q: [u8], body: [u8], idem: str, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock } {
     let now_s = std.time.wall_ns() / 1000000000
+    let stale = "the draft changed; read it again"
+    let store = "could not read the draft back"
+    let nothing: Vec<str> = []
     if route == DRAFTS {
         let list = draft_list(st.cfg.data_dir)
+        let files = draft_files(st.cfg.data_dir, -1)
         o.push_byte('{')
         open(mut o, "drafts", '[')
-        for d in list { put_draft(mut o, d) }
+        for d in list { put_draft(mut o, d, files) }
         close(mut o, ']')
         close(mut o, '}')
         return 200
     }
     if route == DRAFT_CREATE {
-        let d = match draft_fields(body, Draft { id: 0, sender: "", to_addr: "", cc: "", bcc: "", subject: "", body: "", revision: 1, state: "draft", error: "", send_key: "", created: now_s, updated: now_s }) {
+        let d = match draft_fields(body, new_draft(now_s), true) {
             .Ok(d) => d,
             .Err(msg) => return problem(mut o, 400, "bad_request", msg),
         }
+        let carried: Vec<Carried> = []
+        let left: Vec<str> = []
+        if d.kind != "new" {
+            let .Some(i) = find_message(st.snap, d.about) else { return problem(mut o, 404, "not_found", "no such message to answer or pass on") }
+            // Kept by the id that lasts, whichever way the message was named.
+            d.about = key_text(st.snap.key[i])
+            fill_from_message(st.cfg, st.snap, i, body, mut d, mut carried, mut left)
+        }
         let .Some(new_id) = draft_insert(st.cfg.data_dir, d, "") else { return problem(mut o, 500, "store_error", "could not keep the draft") }
-        let .Some(saved) = draft_get(st.cfg.data_dir, new_id) else { return problem(mut o, 500, "store_error", "could not read the draft back") }
-        put_draft(mut o, saved)
+        for f in carried {
+            let .Some(now) = draft_get(st.cfg.data_dir, new_id) else { break }
+            let file = draft_file_add(st.cfg.data_dir, new_id, now.revision, f.name, f.bytes.len().to_i64(), now_s)
+            if file > 0 && keep_draft_file(st.cfg.data_dir, new_id, file, f.name, f.bytes) { continue }
+            if file > 0 { let _ = draft_file_forget(st.cfg.data_dir, file) }
+            left.push(f.name.clone())
+        }
+        if !show_draft(mut st, new_id, left, mut o) { return problem(mut o, 500, "store_error", store) }
         return 201
     }
     let did = std.num.parse_i64(id) ?? -1
     let .Some(d) = draft_get(st.cfg.data_dir, did) else { return problem(mut o, 404, "not_found", "no such draft") }
     if route == DRAFT_GET {
-        put_draft(mut o, d)
+        put_draft(mut o, d, draft_files(st.cfg.data_dir, did))
         return 200
     }
     if route == DRAFT_EDIT {
-        if d.state != "draft" && d.state != "failed" { return problem(mut o, 409, "not_editable", "only a draft can be changed") }
-        if query_value(q, "rev") is .Some(v) && (std.num.parse_i64(v) ?? -1) != d.revision {
-            return problem(mut o, 409, "stale", "the draft changed; read it again")
-        }
-        let next = match draft_fields(body, Draft { id: d.id, sender: d.sender.clone(), to_addr: d.to_addr.clone(), cc: d.cc.clone(), bcc: d.bcc.clone(), subject: d.subject.clone(), body: d.body.clone(), revision: d.revision, state: d.state.clone(), error: d.error.clone(), send_key: d.send_key.clone(), created: d.created, updated: now_s }) {
+        if !open_draft(d) { return problem(mut o, 409, "not_editable", "only a draft can be changed") }
+        if !at_revision(q, d) { return problem(mut o, 409, "stale", stale) }
+        let changed = same_draft(d)
+        changed.updated = now_s
+        let next = match draft_fields(body, changed, false) {
             .Ok(x) => x,
             .Err(msg) => return problem(mut o, 400, "bad_request", msg),
         }
-        if !draft_save(st.cfg.data_dir, did, d.revision, next, "") { return problem(mut o, 409, "stale", "the draft changed; read it again") }
-        let .Some(saved) = draft_get(st.cfg.data_dir, did) else { return problem(mut o, 500, "store_error", "could not read the draft back") }
-        put_draft(mut o, saved)
+        if !draft_save(st.cfg.data_dir, did, d.revision, next, "") { return problem(mut o, 409, "stale", stale) }
+        if !show_draft(mut st, did, nothing, mut o) { return problem(mut o, 500, "store_error", store) }
         return 200
     }
     if route == DRAFT_DELETE {
-        if d.state != "draft" && d.state != "failed" { return problem(mut o, 409, "not_deletable", "only a draft can be deleted") }
-        if !draft_delete(st.cfg.data_dir, did) { return problem(mut o, 409, "not_deletable", "only a draft can be deleted") }
+        // Deleting sends nothing, so everything may go but a draft Mail is being asked to send
+        // right now: a sent one is only a record, and one whose send nobody knows the end of
+        // has to leave the list some day.
+        let busy = "this draft is being sent; it can be deleted when that has ended"
+        if d.state == "sending" { return problem(mut o, 409, "not_deletable", busy) }
+        if !draft_delete(st.cfg.data_dir, did) { return problem(mut o, 409, "not_deletable", busy) }
+        let _ = drop_draft_files(st.cfg.data_dir, did)
+        tell_draft(mut st.writes, did, d.revision, "deleted")
         o.push_str("{\"deleted\":true}")
+        return 200
+    }
+    if route == DRAFT_FILE_ADD {
+        if !open_draft(d) { return problem(mut o, 409, "not_editable", "only a draft can be changed") }
+        if !at_revision(q, d) { return problem(mut o, 409, "stale", stale) }
+        let name = file_name(query_value(q, "name") ?? "")
+        if name.len() == 0 { return problem(mut o, 400, "bad_request", "name is needed: the file's name, one line, up to 200 bytes") }
+        if body.len() == 0 { return problem(mut o, 400, "bad_request", "the file is empty: send its bytes as the body") }
+        let files = draft_files(st.cfg.data_dir, did)
+        let total: u64 = body.len()
+        for f in files { total += f.size.to_u64() }
+        if files.len() >= FILES_MOST || total > FILES_CAP { return problem(mut o, 413, "too_large", "a draft takes up to ${FILES_MOST} files of ${FILES_CAP / 1048576} MB together") }
+        let file = draft_file_add(st.cfg.data_dir, did, d.revision, name, body.len().to_i64(), now_s)
+        if file == 0 { return problem(mut o, 409, "stale", stale) }
+        if !keep_draft_file(st.cfg.data_dir, did, file, name, body) {
+            let _ = draft_file_forget(st.cfg.data_dir, file)
+            return problem(mut o, 500, "cannot_write", "the file could not be written to applemaild's folder")
+        }
+        if !show_draft(mut st, did, nothing, mut o) { return problem(mut o, 500, "store_error", store) }
+        return 201
+    }
+    if route == DRAFT_FILE_DELETE {
+        if !open_draft(d) { return problem(mut o, 409, "not_editable", "only a draft can be changed") }
+        if !at_revision(q, d) { return problem(mut o, 409, "stale", stale) }
+        let file = std.num.parse_i64(part) ?? -1
+        let there = false
+        for f in draft_files(st.cfg.data_dir, did) { if f.id == file { there = true } }
+        if !there { return problem(mut o, 404, "not_found", "this draft has no such file") }
+        if !draft_file_remove(st.cfg.data_dir, did, d.revision, file, now_s) { return problem(mut o, 409, "stale", stale) }
+        let _ = drop_draft_file(st.cfg.data_dir, did, file)
+        if !show_draft(mut st, did, nothing, mut o) { return problem(mut o, 500, "store_error", store) }
         return 200
     }
     if route == DRAFT_SEND {
         let confirm = query_value(q, "confirm") ?? ""
         let idem_key = idem.trim().clone()
         if confirm.len() == 0 { return problem(mut o, 400, "confirm_required", "send the draft's revision as confirm") }
-        if (std.num.parse_i64(confirm) ?? -1) != d.revision {
-            return problem(mut o, 409, "stale", "the draft changed; read it again")
-        }
-        if d.state != "draft" && d.state != "failed" {
+        if (std.num.parse_i64(confirm) ?? -1) != d.revision { return problem(mut o, 409, "stale", stale) }
+        if !open_draft(d) {
             // The same key again is the same send: say how it stands, and send nothing twice.
             if idem_key.len() > 0 && d.send_key == idem_key {
                 o.push_byte('{')
                 j_bool(mut o, "duplicate", true)
                 key(mut o, "draft")
-                put_draft(mut o, d)
+                put_draft(mut o, d, draft_files(st.cfg.data_dir, did))
                 close(mut o, '}')
                 return 200
             }
             return problem(mut o, 409, "not_sendable", "this draft is already sending or sent")
         }
-        if d.to_addr.len() == 0 { return problem(mut o, 400, "bad_request", "a draft needs an address in to before it can be sent") }
+        if d.to_addr.len() == 0 { return problem(mut o, 400, "bad_request", "a draft needs a recipient in to before it can be sent") }
         // Without it Mail would pick its default account, and which one that is, nobody asked.
         if d.sender.len() == 0 { return problem(mut o, 400, "bad_request", "a draft needs the address to send from, in from, before it can be sent") }
+        if d.kind != "new" && find_message(st.snap, d.about) is .None { return problem(mut o, 409, "message_gone", "the message this draft answers or passes on is not in Mail any more") }
         if !st.cfg.control_mail { return problem(mut o, 409, "not_real_mailbox", "sending needs the real Mail mailbox; --mail and --no-mail keep this server read-only") }
         if st.writes.queue.len() >= QUEUE_CAP { return problem(mut o, 503, "busy", "too many changes are waiting for Mail; ask again later") }
-        if !draft_begin_send(st.cfg.data_dir, did, d.revision, idem_key) { return problem(mut o, 409, "stale", "the draft changed; read it again") }
-        let args: Vec<str> = [d.sender.clone(), d.to_addr.clone(), d.cc.clone(), d.bcc.clone(), d.subject.clone(), d.body.clone()]
-        let job = enqueue_send(mut st.writes, args, did)
+        if !draft_begin_send(st.cfg.data_dir, did, d.revision, idem_key) { return problem(mut o, 409, "stale", stale) }
+        tell_draft(mut st.writes, did, d.revision, "sending")
+        let job = enqueue_send(mut st.writes, did)
         o.push_byte('{')
         j_num(mut o, "job", job)
         close(mut o, '}')
@@ -392,16 +853,24 @@ fn drafts_route(mut st: State, route: u32, id: str, q: [u8], body: [u8], idem: s
     404
 }
 
+/// `GET /v1/drafts/{id}/files/{file}`: the bytes of one file of a draft.
+pub fn draft_file_bytes(st: State, id: str, part: str, mut o: std.bytes.Bytes) -> Reply needs { sqlite3.Lib, std.sys.Fs } {
+    let did = std.num.parse_i64(id) ?? -1
+    let file = std.num.parse_i64(part) ?? -1
+    for f in draft_files(st.cfg.data_dir, did) {
+        if f.id != file { continue }
+        let read = try { std.sys.Fs.read_into(draft_file_path(st.cfg.data_dir, did, file, f.name), mut o)?; true } catch { std.sys.IoError { .. } => false }
+        if !read { return json(problem(mut o, 404, "no_file", "the bytes of a file are not kept once its draft is sent")) }
+        return Reply { status: 200, kind: "application/octet-stream", headers: disposition(f.name) }
+    }
+    json(problem(mut o, 404, "not_found", "no such file of a draft"))
+}
+
 fn job_route(st: State, id: str, mut o: std.bytes.Bytes) -> u16 {
     let jid = std.num.parse_u64(id) ?? 0
     for j in st.writes.jobs {
         if j.id == jid {
-            o.push_byte('{')
-            j_num(mut o, "id", j.id)
-            j_str(mut o, "kind", j.kind)
-            j_str(mut o, "status", j.status)
-            j_str(mut o, "error", j.error)
-            close(mut o, '}')
+            put_job(mut o, j)
             return 200
         }
     }
@@ -409,12 +878,12 @@ fn job_route(st: State, id: str, mut o: std.bytes.Bytes) -> u16 {
 }
 
 /// Answers the routes that change things. The door has already checked the token level.
-pub fn answer_write(mut st: State, route: u32, id: str, q: [u8], body: [u8], idem: str, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock } {
+pub fn answer_write(mut st: State, route: u32, id: str, part: str, q: [u8], body: [u8], idem: str, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock } {
     if route == ACTIONS { return action_route(mut st, body, mut o) }
-    if route == DRAFTS || route == DRAFT_CREATE || route == DRAFT_GET || route == DRAFT_EDIT || route == DRAFT_DELETE || route == DRAFT_SEND {
-        return drafts_route(mut st, route, id, q, body, idem, mut o)
-    }
     if route == JOB { return job_route(st, id, mut o) }
+    if route == DRAFTS || route == DRAFT_CREATE || route == DRAFT_GET || route == DRAFT_EDIT || route == DRAFT_DELETE || route == DRAFT_SEND || route == DRAFT_FILE_ADD || route == DRAFT_FILE_DELETE {
+        return drafts_route(mut st, route, id, part, q, body, idem, mut o)
+    }
     problem(mut o, 404, "not_found", "no such route")
 }
 
@@ -432,6 +901,33 @@ pub fn action_args(s: Snapshot, w: Work) -> Result<Vec<str>, str> {
     .Ok([s.accounts[from.account].id.clone(), from.path.clone(), "${s.rowid[i]}", plan.how.clone(), dest_path])
 }
 
+/// What the script that sends is given for a draft, as Mail's index stands now; or why it cannot
+/// be sent any more. `files` are the paths of its files.
+pub fn send_args(s: Snapshot, d: Draft, files: Vec<str>) -> Result<Vec<str>, str> {
+    let gone = "the recipients of this draft cannot be read any more"
+    let .Some(to_addr) = recipients(d.to_addr) else { return .Err(gone) }
+    let .Some(cc) = recipients(d.cc) else { return .Err(gone) }
+    let .Some(bcc) = recipients(d.bcc) else { return .Err(gone) }
+    let how = if d.kind == "new" { "new" } else if d.kind == "forward" { "forward" } else { "reply" }
+    let args: Vec<str> = [d.sender.clone(), recipients_lines(to_addr), recipients_lines(cc), recipients_lines(bcc), d.subject.clone(), d.body.clone(), how.clone()]
+    if d.kind == "new" {
+        for _ in 0..3 { args.push("") }
+    } else {
+        let .Some(i) = find_message(s, d.about) else { return .Err("the message this draft answers or passes on is not in Mail any more") }
+        let from = s.mailboxes[s.mailbox[i].to_u64()]
+        args.push(s.accounts[from.account].id.clone())
+        args.push(from.path.clone())
+        args.push("${s.rowid[i]}")
+    }
+    let paths = std.bytes.Bytes.new()
+    for f in files {
+        paths.push_str(f)
+        paths.push_byte(10)
+    }
+    args.push(std.bytes.Bytes.into_str_lossy(move paths))
+    .Ok(args)
+}
+
 /// How often an action is tried again when Mail does not know the row, and how long between.
 /// Mail's index, and with it this server's picture, is up to a second behind a move.
 const TRIES: u64 = 8
@@ -440,12 +936,7 @@ const TRY_AGAIN_MS: i64 = 500
 /// Runs one Mail change, outside any state lock.
 fn run_one(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, w: Work) -> (str, str) needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if !cfg.control_mail { return ("failed".clone(), "not a real mailbox".clone()) }
-    if w.kind == "send" {
-        let (status, error, _) = run_mail_script(SEND_MAIL, w.args)
-        let state_now = if status == "done" { "sent" } else if status == "unknown" { "unknown" } else { "failed" }
-        let _ = draft_finish_send(cfg.data_dir, w.draft, state_now, error, std.time.wall_ns() / 1000000000)
-        return (status, error)
-    }
+    if w.kind == "send" { return send_one(cfg, state, w) }
     let tried: u64 = 0
     while true {
         let ready = std.sync.Shared.with_mutex(state, { mut st => action_args(st.snap, w) })
@@ -463,6 +954,52 @@ fn run_one(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, w: Work) 
     ("failed".clone(), "".clone())
 }
 
+/// The paths of a draft's files, or `None` when one is not there as it was added. Mail attaches
+/// a file it cannot read as nothing and says no word, so this is checked here, before Mail is asked.
+fn files_ready(data_dir: str, draft: i64) -> Option<Vec<str>> needs { sqlite3.Lib, std.sys.Fs } {
+    let paths: Vec<str> = []
+    for f in draft_files(data_dir, draft) {
+        let path = draft_file_path(data_dir, draft, f.id, f.name)
+        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return .None }
+        if size != f.size.to_u64() { return .None }
+        paths.push(path)
+    }
+    Option.Some(paths)
+}
+
+/// Sends one draft. Asked again only while Mail does not know the row of the message it answers,
+/// which the script finds out before it makes anything: Mail's index is up to a second behind a
+/// move. Anything else, and above all no answer in time, is never asked twice.
+fn send_one(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, w: Work) -> (str, str) needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let status = "failed"
+    let error = "the draft is not there any more"
+    if draft_get(cfg.data_dir, w.draft) is .Some(d) {
+        let tried: u64 = 0
+        while true {
+            let .Some(files) = files_ready(cfg.data_dir, w.draft) else {
+                error = "a file of this draft is not there any more; nothing was sent"
+                break
+            }
+            let ready = std.sync.Shared.with_mutex(state, { mut st => send_args(st.snap, d, files) })
+            let args = match ready {
+                .Ok(a) => a,
+                .Err(why) => { error = why.clone(); break },
+            }
+            let (how, why, number) = run_mail_script(SEND_MAIL, args)
+            status = how.clone()
+            error = why.clone()
+            tried += 1
+            if status != "failed" || number != 1006 || tried >= TRIES { break }
+            std.tasks.sleep(std.time.millis(TRY_AGAIN_MS)) ?? ()
+        }
+    }
+    let state_now = if status == "done" { "sent" } else if status == "unknown" { "unknown" } else { "failed" }
+    let _ = draft_finish_send(cfg.data_dir, w.draft, state_now, error, std.time.wall_ns() / 1000000000)
+    // What went out is with Mail now; the rows stay as the record of it.
+    if status == "done" { let _ = drop_draft_files(cfg.data_dir, w.draft) }
+    (status, error)
+}
+
 /// The worker: one Mail change at a time, so Mail is never asked two things at once.
 pub fn run_writes(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>) needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     while true {
@@ -472,6 +1009,13 @@ pub fn run_writes(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>) ne
         let .Some(w) = found else { continue }
         let (status, error) = run_one(cfg, state, w)
         let job = w.job
-        std.sync.Shared.with_mutex(state, { mut st => set_job(mut st.writes, job, status, error) })
+        let draft = w.draft
+        let sent: Option<Draft> = if w.kind == "send" { draft_get(cfg.data_dir, draft) } else { .None }
+        let revision: i64 = if sent is .Some(d) { d.revision } else { 0 }
+        let now: str = if sent is .Some(d) { d.state.clone() } else { "" }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            set_job(mut st.writes, job, status, error)
+            if now.len() > 0 { tell_draft(mut st.writes, draft, revision, now) }
+        })
     }
 }

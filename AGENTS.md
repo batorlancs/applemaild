@@ -14,7 +14,9 @@ token, drafts stay in applemaild's own store, and sending goes through Mail.app.
 - **Nothing changes mail outside `server/mailapp.blood`.** What can change it lives only in the
   marked `@writes` block of that file and is reached only by the write worker, on the real
   mailbox. Trash and archive are moves to those mailboxes: **never permanently delete mail**.
-  Drafts live only in applemaild's `store.db`, never in Mail, until they are sent. Sending is
+  Drafts and their files live only in applemaild's own folder, never in Mail, until they are
+  sent, and **a mail goes to the draft's recipients and to nobody else**: what Mail fills into
+  a reply by itself is taken out first. Sending is
   Mail's own AppleScript send; no direct SMTP, no Gmail write scopes. `just guard` fails when
   anything else appears, when a file outside `server/mailapp.blood` talks to Mail, or when a
   route outside the named write routes is not a GET/HEAD.
@@ -32,6 +34,13 @@ token, drafts stay in applemaild's own store, and sending goes through Mail.app.
 - **Blood 0.0.26**, pinned. `PATH="$HOME/.blood/bin:$PATH"`. Run `blood guide` before writing
   Blood, and read `docs/blood-notes.md`: it lists what already cost us time.
 - Commit only when the user asks.
+
+## When something is wrong
+
+Sending fails, Mail answers no script, a window flashes at every send, mail is left in
+Drafts: run `just doctor` (it only looks) and read `docs/troubleshooting.md`, which goes from
+what is seen to the cause and to what the owner has to do. An agent never quits Mail and never
+sets the system feature flag itself.
 
 ## Layout
 
@@ -58,7 +67,7 @@ package, and one broken package fails them for all. What each file of `server/` 
 just test      unit tests of every package          just e2e      server against the invented mail
 just e2e-real  rules checked on the real mailbox    just bench    timings, saved under bench/results
 just guard     the safety check                      just check-all  check, test, guard, e2e: no real mail
-just all       check-all and e2e-real
+just all       check-all and e2e-real                just doctor   Mail's state for sending: only looks
 ```
 
 A change is done when `just all` passes. Where there is no mail (a worktree, another machine)
@@ -76,6 +85,7 @@ the user names for it. An agent runs it only when the user named that account in
 | Changing | Read |
 | --- | --- |
 | Anything, the first time | `docs/findings.md` (what is known about Mail's store, measured) |
+| Something is wrong with sending, actions or Mail | `docs/troubleshooting.md`, after `just doctor` |
 | Blood code | `docs/blood-notes.md` |
 | The reader, sync, ids | `docs/mail-store.md` |
 | Routes, JSON shapes | `docs/api.md` |
