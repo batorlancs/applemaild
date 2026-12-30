@@ -196,7 +196,7 @@ and reading the result back over the API:
   (`content` read and set back with more in front) arrived as an empty body. A paragraph
   inserted at the start (`make new paragraph at beginning of content`) lost Mail's quotation
   as well. So the server writes the whole text and attaches the files itself.
-- **Every way of giving text is a quotation**, for a reply and a forward as for a new mail, and
+- **Every way of giving text as `content` is a quotation** (a signature is not: further down), for a reply and a forward as for a new mail, and
   also for a paragraph made with `make new paragraph`: `> ` before every line of the plain part.
 - **`sender` takes a name.** Set to the bare address, the mail's From has no name; set to
   `Full Name <address>` with the account's `full name`, it has it.
@@ -266,7 +266,21 @@ and reading the result back over the API:
   text was set with `make new signature` and `set message signature of` the message (as
   quiet-mail does), with no `content`, arrived with the text as written in the plain part, no
   `> `. In a reply made that way the text stood above Mail's own quotation of the message.
-  applemaild does not do this yet.
+- **applemaild gives the text as such a signature, and it arrives as written.** The script
+  makes the message without `content` (for a reply or a forward it sets `content` to "",
+  which takes Mail's own quotation out), makes a signature with the text, sets it as the
+  `message signature`, sends, and deletes the signature. Measured on mails to the account
+  itself, the plain part read from Mail's file and compared with the draft line by line: a
+  new mail (8 lines, with two spaces in a row, a tab and an indented line), a reply with
+  the message quoted by applemaild (31 lines, the 20 quoted ones with one `> ` and none with
+  two) and a new mail of 295 000 characters (4008 lines) were the same as the draft; the
+  reply had its In-Reply-To. With no wait between setting the signature and `send` it was
+  the same (3 of 3), so the script's wait of 1 s is margin only. `content` of the message
+  stays empty with the signature set, so a script cannot see the text in the message: the
+  script checks that the message has the signature, by name. No signature was left in Mail
+  after any send (`count of signatures` 0). A file of the draft, attached to `content`,
+  comes before the text: the plain part then starts with an empty line, a line with the one
+  character U+FFFC and an empty line (31 December 2026, Mail hidden since its start).
 - **Every message made by script costs Mail one thread for good, and at about 60 Mail answers
   no script any more.** `sample Mail 1` after a fresh start of Mail showed 0 threads of the
   queue `ComposeBackEnd_Scripting._workQueue`; after 3 scripted sends 3, after 2 replies more

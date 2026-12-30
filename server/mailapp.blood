@@ -201,18 +201,26 @@ end askFirst"#
 /// send from its default account without a word. A reply or a forward is Mail's own, so it
 /// carries the headers that keep the conversation together and Mail marks the message as
 /// answered or forwarded. What Mail fills in by itself does not go out: its recipients are taken
-/// off (from the unsent message; that is the only thing ever removed here) and its text is
-/// replaced, so the mail has the draft's recipients, text and files and nothing else. The
-/// recipients are counted before sending. Everything that can be checked is checked before Mail
-/// makes the message, because one that fails afterwards stays in Mail's Drafts.
+/// off (from the unsent message) and its text is emptied, so the mail has the draft's
+/// recipients, text and files and nothing else. The recipients are counted before sending.
+/// Everything that can be checked is checked before Mail makes the message, because one that
+/// fails afterwards stays in Mail's Drafts.
+///
+/// The text is not given as the message's `content`: Mail sends scripted content as a
+/// quotation, `> ` before every line of the plain part. It is given as a signature that is
+/// made for this one mail under one fixed name (`textName`), set on the message, and deleted
+/// again whether the send worked or not (`dropTexts`, which also clears one left by a send
+/// that was cut off); then it arrives as written (`docs/findings.md`). That signature and the
+/// recipients above are the only things ever removed here, and neither is mail. Files come
+/// before the text in the mail: Mail puts a signature last.
 ///
 /// A reply or a forward is made without a window. A new message cannot be: one that is made
 /// without a window is never let go by Mail, which then saves it to Drafts again after it was
-/// sent, about every second time (`docs/findings.md`). Either way Mail has a window of the
-/// message on the screen for about half a second while it sends, behind the window of the
-/// program in front: no way of sending by script was found that does not. Both scripts first ask Mail something small with a short wait
-/// (`askFirst`): a Mail that answers no script any more is then told apart, before anything is
-/// made, from a send that got lost on the way.
+/// sent, about every second time (`docs/findings.md`). A Mail whose own window was opened has
+/// a window of the message on the screen for about half a second all the same; one started
+/// hidden and not opened since has none. Both scripts first ask Mail something small with a
+/// short wait (`askFirst`): a Mail that answers no script any more is then told apart, before
+/// anything is made, from a send that got lost on the way.
 pub const SEND_MAIL: str = r#"on run argv
 set senderAddr to item 1 of argv
 set toList to item 2 of argv
@@ -240,7 +248,7 @@ end try
 end repeat
 if not known then error "no account has this address" number 1001
 if how is "new" then
-set outMsg to make new outgoing message with properties {subject:subjectText, content:bodyText, visible:true}
+set outMsg to make new outgoing message with properties {subject:subjectText, visible:true}
 else
 try
 set box to mailbox boxPath of account id accountId
@@ -258,7 +266,7 @@ delete every to recipient of outMsg
 delete every cc recipient of outMsg
 delete every bcc recipient of outMsg
 set subject of outMsg to subjectText
-set content of outMsg to bodyText
+set content of outMsg to ""
 end if
 if fullName is "" then
 set sender of outMsg to senderAddr
@@ -292,6 +300,17 @@ end repeat
 end tell
 set got to (count of to recipients of outMsg) + (count of cc recipients of outMsg) + (count of bcc recipients of outMsg)
 if got is not wanted then error "the recipients are not the draft's" number 1005
+set theSig to missing value
+if bodyText is not "" then
+my dropTexts()
+set theSig to make new signature with properties {name:my textName(), content:bodyText}
+end if
+try
+if theSig is not missing value then
+set message signature of outMsg to theSig
+if (name of (message signature of outMsg)) is not my textName() then error "the text was not taken" number 1007
+delay 1
+end if
 repeat with f in my splitOn(fileList, linefeed)
 set filePath to (contents of f) as text
 if filePath is not "" then
@@ -300,6 +319,11 @@ tell content of outMsg to make new attachment with properties {file name:theFile
 end if
 end repeat
 if not (send outMsg) then error "not sent" number 1003
+on error m number n
+my dropTexts()
+error m number n
+end try
+my dropTexts()
 end tell
 return "ok"
 end run
@@ -313,6 +337,16 @@ on error number n
 if n is -1712 then error "Mail does not answer" number 1021
 end try
 end askFirst
+
+on textName()
+return "applemaild: the text of one mail"
+end textName
+
+on dropTexts()
+try
+tell application "Mail" to delete (every signature whose name is my textName())
+end try
+end dropTexts
 
 on fileAt(filePath)
 return POSIX file filePath
@@ -347,6 +381,7 @@ pub fn script_error_text(n: i64) -> str {
     if n == 1004 { return "Mail could not start a reply to this message; nothing was sent" }
     if n == 1005 { return "Mail did not take the recipients as the draft has them; nothing was sent" }
     if n == 1006 { return "Mail does not have the message this draft answers (any more); nothing was sent" }
+    if n == 1007 { return "Mail did not take the text of the mail; nothing was sent" }
     if n == 1020 { return "Mail is not running; open it, or start applemaild with --keep-mail-running" }
     if n == 1021 { return "Mail does not answer scripts; quit Mail and open it again. Nothing was sent or changed" }
     if no_such_row(n) { return "Mail does not have this message or mailbox (any more)" }

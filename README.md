@@ -78,9 +78,8 @@ unless you mean it.
 
 A draft is a new message, a reply or a forward, with recipients by name and with files, and
 goes out exactly as it stands when you send it. Changes and sending go through Mail.app's
-scripting, which has limits of its own: on Gmail accounts a message cannot be archived, the
-text is plain, and the plain-text part of a sent mail has `> ` before every line (readers that
-show HTML show it as written). Both are in
+scripting, which has limits of its own: on Gmail accounts a message cannot be archived, and
+the text is plain (it arrives as written). Both are in
 [docs/api.md](docs/api.md), with how they were measured in [docs/findings.md](docs/findings.md).
 
 All routes, filters and tools: [docs/api.md](docs/api.md).

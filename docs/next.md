@@ -11,10 +11,6 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
 - A failing indexer is not in `/v1/health`: it is a process of its own, and its exit code and
   message go nowhere when the server starts it.
 - HTML bodies for drafts: today the text is plain.
-- The text of a mail as a one-time signature instead of `content`, as quiet-mail does it: it
-  arrives as written, without `> ` in the plain part (`docs/findings.md`). To settle first:
-  it makes and deletes a signature in Mail for each send, and a reply would have to lose
-  Mail's own quotation, since the draft's text already has the message quoted.
 - A way to send that shows no window and does not wear Mail out: none exists in Mail's
   scripting, and the Shortcuts action "Send Email" is that same scripting
   (`docs/findings.md`). A Mail started hidden shows no window (4 of 4); to find out is how
@@ -30,9 +26,9 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
 - A sender name per draft: Mail uses the name the account has.
 - The other addresses of an account (aliases, or a login that is not the address): a reply
   fills `from` and leaves "yourself" out only for the address the account signs in with.
-- Mail turns the text of a scripted mail into a quotation (`docs/findings.md`): the plain-text
-  part has `> ` before every line. Only sending without AppleScript would cure it, and that is a
-  decision about what applemaild may do, not a fix.
+- A file of a draft stands before the text in the mail that goes out, and the plain-text part
+  has a placeholder line for it there: the text is a signature (`docs/findings.md`), and Mail
+  puts a signature last.
 - Archive on Gmail, and a move out of Gmail's Trash straight into a mailbox: Mail's scripting
   cannot do them (`not_possible`). Gmail's own API could, with a permission that can change mail.
 - Moves on an account with plain folders (Exchange, other IMAP) were never run against a live

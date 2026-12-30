@@ -16,7 +16,8 @@ token, drafts stay in applemaild's own store, and sending goes through Mail.app.
   mailbox. Trash and archive are moves to those mailboxes: **never permanently delete mail**.
   Drafts and their files live only in applemaild's own folder, never in Mail, until they are
   sent, and **a mail goes to the draft's recipients and to nobody else**: what Mail fills into
-  a reply by itself is taken out first. Sending is
+  a reply by itself is taken out first. The text goes in as a signature made for that one mail
+  and deleted after it, the only other thing the script ever deletes. Sending is
   Mail's own AppleScript send; no direct SMTP, no Gmail write scopes. `just guard` fails when
   anything else appears, when a file outside `server/mailapp.blood` talks to Mail, or when a
   route outside the named write routes is not a GET/HEAD.

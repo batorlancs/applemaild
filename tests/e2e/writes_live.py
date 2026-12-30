@@ -15,7 +15,7 @@ not matter.
 It starts a server of its own on a free port, with a folder of its own for tokens and drafts,
 so the server you run is not disturbed. Prints ids, counts and timings only.
 """
-import argparse, json, os, shutil, subprocess, sys, tempfile, time, urllib.parse
+import argparse, email, email.policy, json, os, shutil, subprocess, sys, tempfile, time, urllib.parse
 sys.path.insert(0, os.path.dirname(__file__))
 from client import Server, Checks, EventStream
 
@@ -242,6 +242,12 @@ try:
                         return out if st == 200 else None
                     time.sleep(1)
 
+            def plain_lines(mid):
+                """The lines of the plain-text part as the mail went out, read from Mail's file."""
+                st, _, out = srv.raw(f"/v1/messages/{mid}/raw", headers={"Authorization": f"Bearer {tok['read']}"})
+                part = email.message_from_bytes(out, policy=email.policy.default).get_body(preferencelist=("plain",)) if st == 200 else None
+                return [l.rstrip() for l in part.get_content().replace("\r\n", "\n").strip("\n").split("\n")] if part else None
+
             def send(did, revision):
                 """Sends a draft that goes to the test account only; anything else stops the test."""
                 d = request(f"/v1/drafts/{did}")[1]
@@ -288,6 +294,8 @@ try:
                 c.ok("it is from the test account", a.account.lower() == m["from"].get("address", "").lower())
                 c.eq("it is to the test account under the name that was given, and to nobody else", [(x.get("name"), x.get("address", "").lower()) for x in m.get("to", [])] + m.get("cc", []), [("Test, Applemaild", a.account.lower())])
                 c.ok("every line that was written arrived", all(line in m.get("text", "") for line in lines))
+                went = plain_lines(m["id"]) or []
+                c.eq("as written in the plain part too: each a line of its own, none turned into a quotation", ([l in went for l in lines], sum(l.startswith(">") for l in went)), ([True, True, True], 0))
                 files = {f["name"]: f for f in m["files"] if not f["inline"]}
                 c.eq("both files arrived under their names", sorted(files), ["applemaild test.bin", "notes.txt"])
                 if "applemaild test.bin" in files:
@@ -303,6 +311,7 @@ try:
                 rid = d["id"]
                 reply_subject = f"Re: applemaild live reply {stamp}"
                 st, d = request(f"/v1/drafts/{rid}", "PATCH", {"subject": reply_subject})
+                reply_text = [l.rstrip() for l in d["body"].strip("\n").split("\n")]
                 status, error, s = job(send(rid, d["revision"]))
                 c.eq("reply: Mail took it", (status, error), ("done", ""))
                 new = arrived(reply_subject)
@@ -312,6 +321,7 @@ try:
                     c.eq("reply: it answers the first mail", (m.get("in_reply_to"), first_mail["message_id"] in m.get("references", [])), (first_mail["message_id"], True))
                     c.eq("reply: to the test account and nobody else", [x.get("address", "").lower() for x in m.get("to", []) + m.get("cc", [])], [a.account.lower()])
                     c.ok("reply: the answer arrived", "The answer." in m.get("text", ""))
+                    c.ok("reply: the plain part is the draft's text line for line, quoted only where the draft quotes", plain_lines(m["id"]) == reply_text)
                     held, _, _ = until(lambda: message(first_mail["id"]), lambda x: x is not None and x["answered"], wait=30)
                     c.ok("reply: Mail marks the first mail as answered", held)
                     held, _, _ = until(lambda: (message(first_mail["id"]), message(m["id"])), lambda x: x[0] is not None and x[1] is not None and x[0]["conversation"] == x[1]["conversation"], wait=60)

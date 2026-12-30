@@ -405,10 +405,13 @@ that meets the worn-out Mail first may still end `unknown`, after 30 s. On a Mac
 owner has turned off the system feature flag `Mail/Linwood` no such limit was seen
 (`docs/findings.md` has the command and how to undo it).
 
-**How the text arrives.** Mail treats text that a script gives it as a quotation (since macOS
-14; `docs/findings.md`). A reader that shows HTML, which is nearly every one, shows the text as
-it was written. The plain-text part of the same mail has `> ` before every line. The text is
-plain: there is no HTML body.
+**How the text arrives.** As it was written, in the plain-text part line for line and in the
+HTML part Mail makes from it. Mail would send text that a script gives it as a quotation
+(`> ` before every line), so applemaild gives the text as a signature that it makes in Mail
+for that one mail and deletes again; for about a second during a send Mail's list of
+signatures has one called "applemaild: the text of one mail" (`docs/findings.md`). A file of
+the draft comes before the text in the mail, and where it stands the plain-text part has a
+line with one placeholder character. The text is plain: there is no HTML body of your own.
 
 ### Jobs
 
