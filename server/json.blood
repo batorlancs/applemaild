@@ -1,0 +1,57 @@
+namespace applemaild
+
+/// Small writers for JSON. Every value written inside an object or a list ends with a comma;
+/// `close` turns the last comma into the closing bracket.
+pub fn key(mut o: std.bytes.Bytes, k: str) {
+    o.push_byte('"')
+    o.push_str(k)
+    o.push_str("\":")
+}
+
+pub fn j_str(mut o: std.bytes.Bytes, k: str, v: str) {
+    key(mut o, k)
+    std.json.push_str(mut o, v)
+    o.push_byte(',')
+}
+
+pub fn j_int(mut o: std.bytes.Bytes, k: str, v: i64) {
+    key(mut o, k)
+    o.push_i64(v)
+    o.push_byte(',')
+}
+
+pub fn j_num(mut o: std.bytes.Bytes, k: str, v: u64) {
+    key(mut o, k)
+    o.push_u64(v)
+    o.push_byte(',')
+}
+
+pub fn j_bool(mut o: std.bytes.Bytes, k: str, v: bool) {
+    key(mut o, k)
+    if v { o.push_str("true,") } else { o.push_str("false,") }
+}
+
+pub fn j_key(mut o: std.bytes.Bytes, k: str, v: u64) {
+    key(mut o, k)
+    o.push_byte('"')
+    push_key(mut o, v)
+    o.push_str("\",")
+}
+
+pub fn open(mut o: std.bytes.Bytes, k: str, bracket: u8) {
+    if k.len() > 0 { key(mut o, k) }
+    o.push_byte(bracket)
+}
+
+/// Ends an object or a list, and adds the comma that the enclosing one expects.
+pub fn close(mut o: std.bytes.Bytes, bracket: u8) {
+    let n = o.len()
+    if n > 0 && o.byte(n - 1) == ',' { o.set(n - 1, bracket) } else { o.push_byte(bracket) }
+    o.push_byte(',')
+}
+
+/// Ends the whole document: the outermost bracket has no comma after it.
+pub fn finish(mut o: std.bytes.Bytes) {
+    let n = o.len()
+    if n > 0 && o.byte(n - 1) == ',' { o.truncate(n - 1) }
+}

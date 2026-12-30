@@ -1,0 +1,71 @@
+{
+ "messages": 63174,
+ "text_bytes": 298868732,
+ "build_s": 51.9,
+ "index_bytes": 782467072,
+ "searches": [
+  {
+   "search": 1,
+   "letters": 5,
+   "trigram": 13893,
+   "trigram_us": 3714,
+   "scan": 13893,
+   "scan_us": 176943,
+   "same": true
+  },
+  {
+   "search": 2,
+   "letters": 6,
+   "trigram": 493,
+   "trigram_us": 1455,
+   "scan": 493,
+   "scan_us": 166816,
+   "same": true
+  },
+  {
+   "search": 3,
+   "letters": 5,
+   "trigram": 1081,
+   "trigram_us": 493,
+   "scan": 1081,
+   "scan_us": 194925,
+   "same": true
+  },
+  {
+   "search": 4,
+   "letters": 5,
+   "trigram": 9369,
+   "trigram_us": 2868,
+   "scan": 9369,
+   "scan_us": 180358,
+   "same": true
+  },
+  {
+   "search": 5,
+   "letters": 5,
+   "trigram": 4935,
+   "trigram_us": 1799,
+   "scan": 4935,
+   "scan_us": 168397,
+   "same": true
+  },
+  {
+   "search": 6,
+   "letters": 4,
+   "trigram": 8829,
+   "trigram_us": 2903,
+   "scan": 8829,
+   "scan_us": 191370,
+   "same": true
+  },
+  {
+   "search": 7,
+   "letters": 3,
+   "trigram": 15042,
+   "trigram_us": 2214,
+   "scan": 15042,
+   "scan_us": 197195,
+   "same": true
+  }
+ ]
+}

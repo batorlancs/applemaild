@@ -1,0 +1,274 @@
+namespace applemaild
+
+/// A message file read into memory: the `.emlx`, and where the message is inside it. `cut`
+/// says that the file is over `WHOLE_CAP` and only its start was read.
+pub struct Opened {
+    file: std.bytes.Bytes
+    from: u64
+    to: u64
+    at: Located
+    cut: bool
+}
+
+/// The largest message file the server reads whole. Mail stores messages of several GB, and
+/// one request must not fill the memory: of a larger file the start is read, as the indexer does.
+const WHOLE_CAP: u64 = 268435456
+
+pub fn open_message(mail_root: str, s: Snapshot, i: u64) -> Option<Opened> needs { std.sys.Fs } {
+    let b = s.mailboxes[s.mailbox[i].to_u64()]
+    let dirs = data_dirs(mail_root, s.accounts[b.account].id, b.path)
+    let .Some(at) = locate(dirs, s.rowid[i]) else { return .None }
+    let size = try { std.sys.Fs.stat(at.path)?.len } catch { std.sys.IoError { .. } => return .None }
+    let cut = size > WHOLE_CAP
+    let file = std.bytes.Bytes.new()
+    // `read_head` reads the whole of a file that is not over its own, smaller limit.
+    if !read_head(at.path, if cut { size } else { 0 }, mut file) { return .None }
+    let .Some((from, to)) = mime.emlx_message(file.view_of()) else { return .None }
+    .Some(Opened { file, from, to, at, cut })
+}
+
+/// The text of a message for reading and for search, and where it came from: the plain part
+/// when it has words in it, else the HTML part turned into text.
+pub fn readable_text(src: [u8], msg: mime.Message, links: bool) -> (str, str) {
+    if mime.text_part(msg) is .Some(t) {
+        let text = mime.body_text(src, msg.parts[t])
+        if text.trim().len() > 0 { return (text, "plain") }
+    }
+    if mime.html_part(msg) is .Some(h) {
+        let html = mime.body_text(src, msg.parts[h])
+        return (htmltext.to_text_with(html, htmltext.Options { links }), "html")
+    }
+    ("", "none")
+}
+
+fn put_people(mut o: std.bytes.Bytes, k: str, people: Vec<mime.Addr>) {
+    if people.len() == 0 { return }
+    open(mut o, k, '[')
+    for p in people {
+        o.push_byte('{')
+        j_str(mut o, "name", p.name)
+        j_str(mut o, "address", p.address)
+        close(mut o, '}')
+    }
+    close(mut o, ']')
+}
+
+/// A part of a message that is a file, and the part number of the forwarded message it is
+/// inside of, "" when it is the message's own.
+pub struct FileRef {
+    part: u64
+    inside: str
+}
+
+/// Every file of a message: attachments, pictures used by the HTML, a forwarded message, and
+/// the files inside a forwarded message too (Mail keeps those under their own part numbers).
+/// The text and HTML that are shown as the message, here and inside a forwarded one, are not.
+pub fn files_of(msg: mime.Message) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    let text = mime.text_part(msg) ?? std.u64.MAX
+    let html = mime.html_part(msg) ?? std.u64.MAX
+    // The forwarded messages around the current part: their depths and part numbers.
+    let depths: Vec<u8> = []
+    let numbers: Vec<str> = []
+    for i in 0..msg.parts.len() {
+        let p = msg.parts[i]
+        while depths.len() > 0 && depths[depths.len() - 1] >= p.depth {
+            let _ = depths.pop() ?? 0
+            let _ = numbers.pop() ?? ""
+        }
+        let inside = if numbers.len() > 0 { numbers[numbers.len() - 1].clone() } else { "" }
+        let forwarded = p.kind == "message/rfc822" || p.kind == "message/global"
+        if !p.multipart && i != text && i != html {
+            let shown_inside = inside.len() > 0 && p.kind.starts_with("text/") && p.name.len() == 0 && p.disposition != "attachment" && !p.cut_out
+            // An invitation is a file even when it has no name and sits beside the text.
+            let invitation = p.kind == "text/calendar"
+            if !shown_inside && (p.disposition == "attachment" || p.name.len() > 0 || p.cut_out || invitation || !p.kind.starts_with("text/")) {
+                out.push(FileRef { part: i, inside })
+            }
+        }
+        if forwarded {
+            depths.push(p.depth)
+            numbers.push(p.number.clone())
+        }
+    }
+    out
+}
+
+/// True for a file the message shows in its own text, such as a picture in the HTML.
+pub fn is_inline(p: mime.Part) -> bool {
+    p.disposition == "inline" || (p.disposition != "attachment" && p.content_id.len() > 0)
+}
+
+/// The number a list shows as a message's attachments: its files, without the ones it shows
+/// in its own text and without what is inside a forwarded message.
+pub fn own_file_count(msg: mime.Message) -> u64 {
+    let n: u64 = 0
+    for f in files_of(msg) {
+        if f.inside.len() == 0 && !is_inline(msg.parts[f.part]) { n += 1 }
+    }
+    n
+}
+
+/// One file of a message: where its bytes are and whether they are on this Mac.
+/// `in_message`: inside the message file. `saved`: Mail cut it out and keeps it beside the
+/// message. `not_downloaded`: Mail cut it out and has not fetched it yet.
+fn put_file(mut o: std.bytes.Bytes, src: [u8], p: mime.Part, inside: str, at: Located) needs { std.sys.Fs } {
+    o.push_byte('{')
+    j_str(mut o, "part", p.number)
+    if inside.len() > 0 { j_str(mut o, "inside", inside) }
+    j_str(mut o, "name", p.name)
+    j_str(mut o, "type", p.kind)
+    if p.content_id.len() > 0 { j_str(mut o, "content_id", p.content_id) }
+    j_bool(mut o, "inline", is_inline(p))
+    if !p.cut_out {
+        j_str(mut o, "state", "in_message")
+        j_num(mut o, "size", mime.body_bytes(src, p).len())
+    } else if stored_attachment(at.attachments, p.number) is .Some(path) {
+        j_str(mut o, "state", "saved")
+        let st = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+        j_num(mut o, "size", st)
+    } else {
+        j_str(mut o, "state", "not_downloaded")
+        // What Mail wrote down is the size of the encoded body it took out.
+        j_num(mut o, "size", if p.encoding == "base64" { p.cut_len / 4 * 3 } else { p.cut_len })
+    }
+    close(mut o, '}')
+}
+
+/// `GET /v1/messages/{id}`: what the index knows, and what the message file holds.
+pub fn put_detail(mut o: std.bytes.Bytes, mail_root: str, s: Snapshot, i: u64, q: [u8]) -> u16 needs { std.sys.Fs } {
+    o.push_byte('{')
+    put_message_fields(mut o, s, i)
+    let .Some(m) = open_message(mail_root, s, i) else {
+        // The index has the row and no file is on this Mac.
+        j_str(mut o, "body", "missing")
+        close(mut o, '}')
+        return 200
+    }
+    let src: [u8] = m.file.view_range(m.from, m.to)
+    let msg = mime.parse(src)
+    j_str(mut o, "body", if m.at.partial { "partial" } else { "full" })
+    if m.cut { j_bool(mut o, "too_large", true) }
+    j_str(mut o, "message_id", msg.message_id)
+    if msg.in_reply_to.len() > 0 { j_str(mut o, "in_reply_to", msg.in_reply_to) }
+    if msg.references.len() > 0 {
+        open(mut o, "references", '[')
+        for r in msg.references {
+            std.json.push_str(mut o, r)
+            o.push_byte(',')
+        }
+        close(mut o, ']')
+    }
+    put_people(mut o, "reply_to", msg.reply_to)
+    let (text, source) = readable_text(src, msg, true)
+    j_str(mut o, "text_from", source)
+    let cap = std.num.max(number(q, "max_chars", 0), 0).to_u64()
+    if cap > 0 && text.len() > cap {
+        j_str(mut o, "text", text[0..text.floor_char_boundary(cap)])
+        j_bool(mut o, "truncated", true)
+    } else {
+        j_str(mut o, "text", text)
+    }
+    if is_on(q, "html") {
+        if mime.html_part(msg) is .Some(h) { j_str(mut o, "html", mime.body_text(src, msg.parts[h])) }
+    }
+    open(mut o, "files", '[')
+    for f in files_of(msg) { put_file(mut o, src, msg.parts[f.part], f.inside, m.at) }
+    close(mut o, ']')
+    close(mut o, '}')
+    200
+}
+
+/// `GET /v1/messages/{id}/raw`: the message as it is in Mail's file.
+pub fn put_raw(mut o: std.bytes.Bytes, mail_root: str, s: Snapshot, i: u64) -> Reply needs { std.sys.Fs } {
+    let .Some(m) = open_message(mail_root, s, i) else {
+        return json(problem(mut o, 404, "no_file", "Mail has no file for this message on this Mac"))
+    }
+    if m.cut {
+        return json(problem(mut o, 413, "too_large", "this message is too large to serve; its file is ${m.at.path}"))
+    }
+    o.push_bytes(m.file.view_range(m.from, m.to))
+    Reply { status: 200, kind: "message/rfc822", headers: "" }
+}
+
+fn put_path(mut o: std.bytes.Bytes, path: str, name: str, kind: str, size: u64) -> u16 {
+    o.push_byte('{')
+    j_str(mut o, "path", path)
+    j_str(mut o, "name", name)
+    j_str(mut o, "type", kind)
+    j_num(mut o, "size", size)
+    close(mut o, '}')
+    200
+}
+
+/// A file name as a `Content-Disposition` header carries it, safe for any characters.
+fn disposition(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Content-Disposition: attachment; filename*=UTF-8''")
+    let b: [u8] = name
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `GET /v1/messages/{id}/files/{part}`: the bytes of one file of a message.
+pub fn put_file_bytes(mut o: std.bytes.Bytes, cfg: Config, s: Snapshot, i: u64, part: str, as_path: bool) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(m) = open_message(cfg.mail_root, s, i) else {
+        return json(problem(mut o, 404, "no_file", "Mail has no file for this message on this Mac"))
+    }
+    let src: [u8] = m.file.view_range(m.from, m.to)
+    let msg = mime.parse(src)
+    for f in files_of(msg) {
+        let p = msg.parts[f.part]
+        if p.number != part { continue }
+        let kind = if p.kind.len() > 0 { p.kind.clone() } else { "application/octet-stream" }
+        let headers = disposition(if p.name.len() > 0 { p.name } else { "part-${p.number}" })
+        let name = if p.name.len() > 0 { p.name.clone() } else { "part-${p.number}" }
+        if !p.cut_out {
+            if m.cut {
+                return json(problem(mut o, 413, "too_large", "this file is inside a message that is too large to serve"))
+            }
+            if as_path {
+                // The file is inside the message: keep a copy in applemaild's own folder.
+                let bytes = mime.body_bytes(src, p)
+                let size = bytes.len()
+                let .Some(path) = keep_file(cfg.data_dir, s.key[i], p.number, name, move bytes) else {
+                    return json(problem(mut o, 500, "cannot_write", "the file could not be written to applemaild's folder"))
+                }
+                return json(put_path(mut o, path, name, kind, size))
+            }
+            o.push_bytes(mime.body_bytes(src, p))
+            return Reply { status: 200, kind, headers }
+        }
+        // Mail keeps it beside the message, or saved it for us after we asked.
+        let found: Option<str> = if stored_attachment(m.at.attachments, p.number) is .Some(path) { Option.Some(path) }
+            else { fetched_copy(cfg.data_dir, s.key[i], p.name) }
+        if found is .Some(path) {
+            if as_path {
+                let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+                return json(put_path(mut o, path, name, kind, size))
+            }
+            let read = try { std.sys.Fs.read_into(path, mut o)?; true } catch { std.sys.IoError { .. } => false }
+            if read { return Reply { status: 200, kind, headers } }
+        }
+        if !cfg.control_mail {
+            return json(problem(mut o, 409, "not_downloaded", "Mail has not downloaded this file yet"))
+        }
+        let b = s.mailboxes[s.mailbox[i].to_u64()]
+        if !request_files(cfg.data_dir, s.key[i], s.accounts[b.account].id, b.path, s.rowid[i]) {
+            return json(problem(mut o, 409, "not_downloaded", "Mail could not be asked to download this file"))
+        }
+        o.push_byte('{')
+        j_str(mut o, "state", "downloading")
+        j_num(mut o, "retry_ms", 500)
+        close(mut o, '}')
+        return Reply { status: 202, kind: "application/json", headers: "Retry-After: 1\r\n" }
+    }
+    json(problem(mut o, 404, "not_found", "this message has no such file"))
+}

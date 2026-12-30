@@ -1,0 +1,209 @@
+namespace sqlite3
+
+/// The Mac's own SQLite, through its C interface. Handles are plain addresses kept in a `u64`:
+/// nothing here reads memory from Blood. Bytes that SQLite owns are copied out with `memcpy`.
+// The system's SQLite is built for many threads (`sqlite3_threadsafe()` is 2): any thread may
+// call it, as long as one connection is used by one thread at a time. Every thread here opens
+// its own.
+pub shareable extern service Lib {
+    fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
+    fn close_v2(db: u64) -> i32 = "sqlite3_close_v2"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode"
+    fn errmsg(db: u64) -> u64 = "sqlite3_errmsg"
+    fn prepare_v2(db: u64, @ptr sql: [u8], n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+    fn clear_bindings(stmt: u64) -> i32 = "sqlite3_clear_bindings"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn bind_int64(stmt: u64, at: i32, v: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_double(stmt: u64, at: i32, v: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_null(stmt: u64, at: i32) -> i32 = "sqlite3_bind_null"
+    fn bind_text(stmt: u64, at: i32, @ptr v: [u8], n: i32, free: u64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(stmt: u64, at: i32, @ptr v: [u8], n: i32, free: u64) -> i32 = "sqlite3_bind_blob"
+    fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    fn column_type(stmt: u64, at: i32) -> i32 = "sqlite3_column_type"
+    fn column_int64(stmt: u64, at: i32) -> i64 = "sqlite3_column_int64"
+    fn column_double(stmt: u64, at: i32) -> f64 = "sqlite3_column_double"
+    fn column_blob(stmt: u64, at: i32) -> u64 = "sqlite3_column_blob"
+    fn column_bytes(stmt: u64, at: i32) -> i32 = "sqlite3_column_bytes"
+    fn changes(db: u64) -> i32 = "sqlite3_changes"
+    fn last_insert_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn memcpy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn strlen(s: u64) -> u64 = "strlen"
+}
+
+/// What went wrong, with SQLite's own code and words.
+@derive(Show)
+pub struct Error { code: i32, message: str }
+
+pub const ROW: i32 = 100
+pub const DONE: i32 = 101
+const OPEN_READONLY: i32 = 1
+const OPEN_READWRITE: i32 = 2
+const OPEN_CREATE: i32 = 4
+const OPEN_URI: i32 = 64
+const OPEN_NOMUTEX: i32 = 32768
+/// SQLITE_TRANSIENT: SQLite copies the bytes before the call returns.
+const COPY: u64 = 18446744073709551615
+
+/// One open database. Close it with `close`.
+@derive(Copy)
+pub struct Db { raw: u64 }
+
+/// One compiled statement. Free it with `finalize`.
+@derive(Copy)
+pub struct Stmt { raw: u64, db: u64 }
+
+fn c_text(at: u64) -> str needs { Lib } {
+    if at == 0 { return "" }
+    let n = Lib.strlen(at)
+    let out = std.bytes.Bytes.zeroed(n)
+    if n > 0 { let _ = Lib.memcpy(mut out.slice_mut(0, n), at, n) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn failure(db: u64, code: i32) -> Error needs { Lib } {
+    Error { code, message: c_text(Lib.errmsg(db)) }
+}
+
+fn open_with(path: str, flags: i32) -> Db needs { Lib } fails { Error } {
+    let z = std.bytes.Bytes.with_capacity(path.len() + 1)
+    z.push_str(path)
+    z.push_byte(0)
+    let raw: u64 = 0
+    let rc = Lib.open_v2(z.view_of(), mut raw, flags, 0)
+    if rc != 0 {
+        let e = failure(raw, rc)
+        if raw != 0 { let _ = Lib.close_v2(raw) }
+        fail e
+    }
+    let _ = Lib.busy_timeout(raw, 2000)
+    Db { raw }
+}
+
+/// Opens a file for reading only. SQLite itself refuses every write on this connection.
+pub fn Db.open_read(path: str) -> Db needs { Lib } fails { Error } {
+    open_with(path, OPEN_READONLY | OPEN_NOMUTEX)?
+}
+
+/// Opens a file for reading and writing, and creates it when it is not there.
+pub fn Db.open_write(path: str) -> Db needs { Lib } fails { Error } {
+    open_with(path, OPEN_READWRITE | OPEN_CREATE | OPEN_NOMUTEX)?
+}
+
+pub fn Db.close(d: Db) needs { Lib } {
+    let _ = Lib.close_v2(d.raw)
+}
+
+pub fn Db.prepare(d: Db, sql: str) -> Stmt needs { Lib } fails { Error } {
+    let raw: u64 = 0
+    let rc = Lib.prepare_v2(d.raw, sql, sql.len().to_i32(), mut raw, 0)
+    if rc != 0 { fail failure(d.raw, rc) }
+    Stmt { raw, db: d.raw }
+}
+
+/// Runs one statement that returns nothing.
+pub fn Db.exec(d: Db, sql: str) needs { Lib } fails { Error } {
+    let st = d.prepare(sql)?
+    let rc = Lib.step(st.raw)
+    let _ = Lib.finalize(st.raw)
+    if rc != ROW && rc != DONE { fail failure(d.raw, rc) }
+}
+
+/// The first column of the first row as a number, or 0 when there is no row.
+pub fn Db.int(d: Db, sql: str) -> i64 needs { Lib } fails { Error } {
+    let st = d.prepare(sql)?
+    let v: i64 = 0
+    let rc = Lib.step(st.raw)
+    if rc == ROW { v = Lib.column_int64(st.raw, 0) }
+    let _ = Lib.finalize(st.raw)
+    if rc != ROW && rc != DONE { fail failure(d.raw, rc) }
+    v
+}
+
+pub fn Db.changes(d: Db) -> u64 needs { Lib } {
+    std.num.max(Lib.changes(d.raw), 0).to_u64()
+}
+
+pub fn Db.last_rowid(d: Db) -> i64 needs { Lib } {
+    Lib.last_insert_rowid(d.raw)
+}
+
+/// Moves to the next row: true when there is one, false at the end.
+pub fn Stmt.next(s: Stmt) -> bool needs { Lib } fails { Error } {
+    let rc = Lib.step(s.raw)
+    if rc == ROW { return true }
+    if rc == DONE { return false }
+    fail failure(s.db, rc)
+}
+
+/// Runs a statement that returns no rows, and makes it ready to run again.
+pub fn Stmt.run(s: Stmt) needs { Lib } fails { Error } {
+    let rc = Lib.step(s.raw)
+    let _ = Lib.reset(s.raw)
+    if rc != ROW && rc != DONE { fail failure(s.db, rc) }
+}
+
+pub fn Stmt.reset(s: Stmt) needs { Lib } {
+    let _ = Lib.reset(s.raw)
+    let _ = Lib.clear_bindings(s.raw)
+}
+
+pub fn Stmt.finalize(s: Stmt) needs { Lib } {
+    let _ = Lib.finalize(s.raw)
+}
+
+/// Parameters count from 1, as in SQLite.
+pub fn Stmt.bind_int(s: Stmt, at: u64, v: i64) needs { Lib } {
+    let _ = Lib.bind_int64(s.raw, at.to_i32(), v)
+}
+
+pub fn Stmt.bind_text(s: Stmt, at: u64, v: [u8]) needs { Lib } {
+    let _ = Lib.bind_text(s.raw, at.to_i32(), v, v.len().to_i32(), COPY)
+}
+
+pub fn Stmt.bind_blob(s: Stmt, at: u64, v: [u8]) needs { Lib } {
+    let _ = Lib.bind_blob(s.raw, at.to_i32(), v, v.len().to_i32(), COPY)
+}
+
+pub fn Stmt.bind_null(s: Stmt, at: u64) needs { Lib } {
+    let _ = Lib.bind_null(s.raw, at.to_i32())
+}
+
+/// Columns count from 0, as in SQLite.
+pub fn Stmt.int(s: Stmt, at: u64) -> i64 needs { Lib } {
+    Lib.column_int64(s.raw, at.to_i32())
+}
+
+pub fn Stmt.real(s: Stmt, at: u64) -> f64 needs { Lib } {
+    Lib.column_double(s.raw, at.to_i32())
+}
+
+pub fn Stmt.is_null(s: Stmt, at: u64) -> bool needs { Lib } {
+    Lib.column_type(s.raw, at.to_i32()) == 5
+}
+
+/// Appends the column's bytes to `out` and returns how many there were.
+pub fn Stmt.bytes_into(s: Stmt, at: u64, mut out: std.bytes.Bytes) -> u64 needs { Lib } {
+    let from = Lib.column_blob(s.raw, at.to_i32())
+    let n = std.num.max(Lib.column_bytes(s.raw, at.to_i32()), 0).to_u64()
+    if from == 0 || n == 0 { return 0 }
+    let start = out.len()
+    out.resize(start + n, 0)
+    let _ = Lib.memcpy(mut out.slice_mut(start, start + n), from, n)
+    n
+}
+
+pub fn Stmt.bytes(s: Stmt, at: u64) -> Vec<u8> needs { Lib } {
+    let out = std.bytes.Bytes.new()
+    let _ = s.bytes_into(at, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The column as text. Bytes that are not UTF-8 are replaced, never refused.
+pub fn Stmt.text(s: Stmt, at: u64) -> str needs { Lib } {
+    let out = std.bytes.Bytes.new()
+    let _ = s.bytes_into(at, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}

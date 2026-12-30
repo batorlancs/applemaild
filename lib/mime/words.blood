@@ -1,0 +1,103 @@
+namespace mime
+
+// RFC 2047 encoded words: "=?charset?B?base64?=" and "=?charset?Q?quoted?=" in header text.
+
+/// Where the pieces of one encoded word are.
+@derive(Copy)
+priv struct Word {
+    charset_from: u64
+    charset_to: u64
+    base64: bool
+    text_from: u64
+    text_to: u64
+    end: u64
+}
+
+/// The encoded word that starts at `at` (which is at "=?"), if there is a whole one. When
+/// there is none because the line has no "?=" after `at`, `barren_to` is set to the end of
+/// that line: no encoded word starts before it, and the caller need not look (looking at
+/// every "=?" of a long line without an end would take time squared).
+priv fn encoded_word(raw: [u8], at: u64, mut barren_to: u64) -> Option<Word> {
+    let n = raw.len()
+    let charset_from = at + 2
+    let i = charset_from
+    while i < n && raw[i] != '?' && raw[i] > ' ' && raw[i] < 0x7F && i - charset_from < 64 { i += 1 }
+    if i >= n || raw[i] != '?' || i == charset_from { return .None }
+    let charset_to = i
+    if i + 2 >= n || raw[i + 2] != '?' { return .None }
+    let kind = std.text.ascii_lower(raw[i + 1])
+    if kind != 'b' && kind != 'q' { return .None }
+    let text_from = i + 3
+    // The text runs to the first "?=" and stays on its line.
+    let j = text_from
+    while j + 1 < n {
+        let c = raw[j]
+        if c == '\r' || c == '\n' {
+            barren_to = j
+            return .None
+        }
+        if c == '?' && raw[j + 1] == '=' {
+            // An RFC 2231 language ("utf-8*en") is not part of the charset.
+            let star = std.bytes.find_byte(raw, charset_from, charset_to, '*')
+            return .Some(Word { charset_from, charset_to: star, base64: kind == 'b', text_from, text_to: j, end: j + 2 })
+        }
+        j += 1
+    }
+    barren_to = n
+    .None
+}
+
+/// Appends header text that is not in an encoded word: as it is when it is valid UTF-8, read
+/// as windows-1252 when it is not (raw 8-bit bytes are not allowed there, but they occur).
+priv fn push_plain(raw: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    if from >= to { return }
+    if std.bytes.is_valid_utf8_range(raw, from, to) {
+        out.push_bytes(raw[from..to])
+    } else {
+        push_single_byte(raw, from, to, 0, mut out)
+    }
+}
+
+/// Header text with its RFC 2047 encoded words decoded. White space between two encoded words
+/// is dropped, as the RFC says, and two words in the same charset are joined before they are
+/// decoded, because some programs cut a character in two. A word in a charset that is not
+/// known is read as UTF-8 or windows-1252; what is no whole encoded word stays as it is.
+pub fn decode_words(raw: [u8]) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pending = std.bytes.Bytes.new()
+    let pending_charset: str = ""
+    let have_pending = false
+    let plain_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let q = std.bytes.find(raw, i, n, "=?")
+        if q >= n { break }
+        let barren_to: u64 = 0
+        let .Some(w) = encoded_word(raw, q, mut barren_to) else {
+            i = std.num.max(q + 1, barren_to)
+            continue
+        }
+        let charset = lower_text(raw, w.charset_from, w.charset_to)
+        let joins = have_pending && blank(raw, plain_from, q)
+        if !joins || charset != pending_charset {
+            if have_pending {
+                out.push_str(decode_text(pending.view_of(), pending_charset))
+                pending.clear()
+            }
+            if !joins { push_plain(raw, plain_from, q, mut out) }
+        }
+        if w.base64 {
+            push_base64_decoded(raw, w.text_from, w.text_to, mut pending)
+        } else {
+            push_quoted_printable_decoded(raw, w.text_from, w.text_to, true, mut pending)
+        }
+        pending_charset = charset
+        have_pending = true
+        plain_from = w.end
+        i = w.end
+    }
+    if have_pending { out.push_str(decode_text(pending.view_of(), pending_charset)) }
+    push_plain(raw, plain_from, n, mut out)
+    out.into_str_lossy()
+}

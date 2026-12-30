@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>applemaild build report</title>
+<meta name="claude:search" content="Report on applemaild, a read-only local server for Apple Mail written in Blood. It shows benchmark timings against other Apple Mail MCP servers on a log-scale dot chart with a full table, the test results, a comparison of search engines, and what is still open. A technical status page with charts and tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Schibsted+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column of 72rem; summary tiles first, then the benchmark chart with
+   its table, then short sections of two-column facts. Figures in mono, everything else in sans. */
+:root {
+  --bg: #f1f3f6;
+  --surface: #ffffff;
+  --ink: #171a1f;
+  --muted: #5b6470;
+  --line: #dde2e8;
+  --accent: #1b64be;
+  --soft: #e8eef7;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --floor: #8a929c;
+  --good: #0aac23;
+  --warn: #fbb315;
+  --display: "Schibsted Grotesk", "IBM Plex Sans", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #101214; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #2e3238;
+    --accent: #6aabf1; --soft: #1f2732; --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    --floor: #7d8590; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #101214; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #2e3238;
+  --accent: #6aabf1; --soft: #1f2732; --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+  --floor: #7d8590; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.55 var(--body); }
+main { max-width: 72rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; display: flex; flex-direction: column; gap: 2.75rem; }
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(2rem, 4.5vw, 2.9rem); line-height: 1.08; font-weight: 700; }
+h2 { font-size: 1.5rem; line-height: 1.2; font-weight: 600; }
+h3 { font-size: 1.02rem; font-weight: 600; }
+p { margin: 0; max-width: 66ch; }
+a { color: var(--accent); }
+code, .num { font-family: var(--mono); font-size: 0.92em; }
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.lede { font-size: 1.12rem; max-width: 62ch; }
+header { display: flex; flex-direction: column; gap: 1rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.chip { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.22rem 0.65rem; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 0.85rem; }
+.chip i { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--good); display: inline-block; }
+.chip.open i { background: var(--warn); }
+section { display: flex; flex-direction: column; gap: 1.1rem; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: 0.75rem; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.15rem; }
+.tile b { font: 500 1.7rem/1.15 var(--mono); font-variant-numeric: tabular-nums; }
+.tile b small { font-size: 0.95rem; color: var(--muted); font-weight: 400; }
+.tile span { font-size: 0.86rem; color: var(--muted); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1.1rem 1.2rem; display: flex; flex-direction: column; gap: 0.8rem; }
+.viz-root { position: relative; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.35rem 1.2rem; font-size: 0.86rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 0.45rem; }
+.key { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+.key.k1 { background: var(--series-1); }
+.key.k2 { background: var(--series-2); }
+.key.k2o { background: transparent; border: 2px solid var(--series-2); }
+.key.k3 { width: 22px; height: 6px; border-radius: 3px; background: var(--series-3); }
+.key.k4 { width: 2px; height: 13px; border-radius: 0; background: var(--floor); margin: 0 4px; }
+.chart-scroll { overflow-x: auto; }
+svg text { font-family: var(--body); fill: var(--muted); font-size: 12px; }
+svg .row-name { fill: var(--ink); font-size: 13px; font-weight: 500; }
+svg .val { fill: var(--ink); font-family: var(--mono); font-size: 12px; }
+svg .grid { stroke: var(--line); stroke-width: 1; }
+svg .hit { fill: transparent; cursor: default; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--surface); font-size: 0.8rem; line-height: 1.35; padding: 0.4rem 0.6rem; border-radius: 6px; max-width: 17rem; opacity: 0; transition: opacity 0.1s; z-index: 2; }
+.tip.on { opacity: 1; }
+.table-scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; padding: 0.5rem 0.7rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+td.n, th.n { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 0.9rem; }
+ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.35rem; max-width: 70ch; }
+.note { border-left: 3px solid var(--warn); background: var(--surface); padding: 0.75rem 1rem; border-radius: 0 8px 8px 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.flow { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.75rem; }
+.flow div { border: 1px solid var(--line); border-radius: 8px; padding: 0.7rem 0.85rem; background: var(--soft); display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.9rem; }
+.flow div b { font-family: var(--display); font-size: 0.98rem; }
+pre { margin: 0; background: var(--soft); border-radius: 8px; padding: 0.8rem 1rem; overflow-x: auto; font: 400 0.84rem/1.55 var(--mono); }
+footer { color: var(--muted); font-size: 0.85rem; }
+@media (prefers-reduced-motion: reduce) { .tip { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="chips">
+    <span class="chip"><i></i>Read-only, checked on every build</span>
+    <span class="chip"><i></i><span id="chip-tests">all tests pass</span></span>
+    <span class="chip open"><i></i>4 other servers not measured yet</span>
+  </div>
+  <h1>applemaild: a fast local server for Apple Mail, in Blood</h1>
+  <p class="lede">One program on this Mac reads what Apple Mail has already synced and serves it to any client over HTTP and to agents as MCP tools. It only reads. This page shows how fast it is, how that was checked, and what is still open.</p>
+</header>
+
+<section aria-label="Headline numbers">
+  <div class="tiles" id="tiles"></div>
+  <p class="muted">Measured on this Mac (Apple M4, 16 GB, macOS 27.2) against the real mailbox: <span class="num">63,174</span> messages in 60 mailboxes, two Gmail and two Exchange accounts. Median of 10 calls after 5 warm-up calls.</p>
+</section>
+
+<section>
+  <h2>Benchmarks against other Apple Mail servers</h2>
+  <p>Each row is one question a client asks. Position is time on a logarithmic scale: every step to the right is ten times slower.</p>
+  <div class="card viz-root" id="viz">
+    <div class="legend">
+      <span><i class="key k1"></i>applemaild (measured here)</span>
+      <span><i class="key k2"></i>mcp-apple-mail 3.3.0 (measured here)</span>
+      <span><i class="key k2o"></i>mcp-apple-mail, one call only: too slow to repeat</span>
+      <span><i class="key k3"></i>other servers, as their benchmark page reports</span>
+      <span><i class="key k4"></i>raw SQLite query on Mail's index, no server</span>
+    </div>
+    <div class="chart-scroll"><svg id="chart" role="img" aria-label="Dot chart of response times per scenario on a logarithmic axis. The table below holds every value."></svg></div>
+    <div class="tip" id="tip"></div>
+  </div>
+  <div class="card">
+    <h3>Every number</h3>
+    <div class="table-scroll"><table id="bench-table"></table></div>
+    <p class="muted" style="font-size:0.86rem">Milliseconds. applemaild is asked over HTTP on a kept-open connection; with a new connection per call add about 0.15 ms. mcp-apple-mail is asked over MCP on stdio, started read-only. A scenario whose first call took over 10 s was not repeated; its one time is shown.</p>
+  </div>
+  <div class="note">
+    <h3>What this comparison does and does not show</h3>
+    <ul>
+      <li><b>Measured on this Mac, same mailbox:</b> applemaild, mcp-apple-mail 3.3.0 (every call is an AppleScript round trip to Mail), and a raw SQLite query as the floor.</li>
+      <li><b>Not measured here:</b> imdinu/apple-mail-mcp, BastianZim/apple-mail-mcp, rusty_apple_mail_mcp and pl-lyfx/apple-mail-mcp. They were not installed for this run. Their green ranges are the numbers from imdinu's public benchmark page (73,500 messages, M4 Max), so that comparison is across two machines.</li>
+      <li><b>To close the gap:</b> run <code>bench/setup.sh</code>, then <code>just bench</code>. The adapters for all four are written and will fill the same chart.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <h2>What was built</h2>
+  <div class="flow">
+    <div><b>Mail.app</b><span>Syncs the accounts and writes <code>~/Library/Mail/V10</code>. applemaild never writes there.</span></div>
+    <div><b>applemaild serve</b><span>Holds Mail's whole index in memory, reloads it when Mail writes, answers HTTP and MCP on 127.0.0.1.</span></div>
+    <div><b>applemaild index</b><span>Reads every message file on all cores and keeps the text and a full-text index in its own store.</span></div>
+    <div><b>Your client, your agents</b><span>One REST API and seven MCP tools on the same port, with the same answers.</span></div>
+  </div>
+  <div class="two">
+    <div class="card">
+      <h3>REST API</h3>
+      <div class="table-scroll"><table>
+        <tr><td><code>/v1/accounts</code>, <code>/v1/mailboxes</code></td><td>names, roles, counts</td></tr>
+        <tr><td><code>/v1/messages</code></td><td>lists with filters and paging</td></tr>
+        <tr><td><code>/v1/messages/{id}</code></td><td>text, people, files</td></tr>
+        <tr><td><code>…/raw</code>, <code>…/files/{part}</code></td><td>original message, attachment bytes or path</td></tr>
+        <tr><td><code>/v1/conversations</code></td><td>threads, also by message</td></tr>
+        <tr><td><code>/v1/search</code></td><td>subject, people, body, or all</td></tr>
+        <tr><td><code>/v1/changes</code></td><td>what changed since a revision</td></tr>
+        <tr><td><code>POST /v1/refresh</code></td><td>ask Mail to check for new mail now</td></tr>
+      </table></div>
+    </div>
+    <div class="card">
+      <h3>For agents (MCP on <code>/mcp</code>)</h3>
+      <p><code>mail_search</code>, <code>mail_list</code>, <code>mail_read</code>, <code>mail_conversation</code>, <code>mail_folders</code>, <code>mail_file</code>, <code>mail_status</code>.</p>
+      <ul>
+        <li>Lists come in a brief form: <span class="num" id="brief-size">about 200</span> bytes a message, against <span class="num" id="full-size">about 500</span> for the full one.</li>
+        <li>Dates as ISO text, a snippet around the hit, text cut at <code>max_chars</code>.</li>
+        <li><code>mail_file</code> answers with a path on disk, so an agent can open the attachment.</li>
+        <li>No tool can send, move, delete or mark.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="two">
+    <div class="card">
+      <h3>Partial messages and attachments</h3>
+      <ul>
+        <li><span class="num">36,917</span> of <span class="num">63,174</span> messages are partial files. Their text is there; applemaild reads all of them.</li>
+        <li>Every file of a message is listed with its state: inside the message, saved beside it, or not downloaded.</li>
+        <li>Ask for a file Mail has not downloaded and applemaild tells Mail to fetch it, answers <span class="num">202</span>, then serves it: about 3 s for a small file.</li>
+        <li>Attachment counts are exact once indexed. Mail's own table misses files inside whole messages.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Staying in step with Mail</h3>
+      <ul>
+        <li>A change in Mail's index is in the API after about <span class="num">0.3 s</span>, with no polling by the client: ask <code>/v1/changes</code>.</li>
+        <li>A new message is searchable by subject at once and by body as soon as the indexer has read it.</li>
+        <li>Ids come from the Message-ID header, so they survive Mail renumbering or moving a message.</li>
+        <li>Every 120 s Mail is asked to check for new mail. Mail has to be running to fetch.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>How it was checked</h2>
+  <div class="card">
+    <div class="table-scroll"><table id="tests-table"></table></div>
+  </div>
+  <div class="card">
+    <h3>Bugs the tests found before you did</h3>
+    <ul>
+      <li>Replies showed without <code>Re:</code>. Mail keeps the prefix in a separate column.</li>
+      <li>Calendar invitations inside a message were not listed as files.</li>
+      <li>Files inside a forwarded message were missing from the list.</li>
+      <li>The attachment count came from a table of Mail's that skips most attachments.</li>
+      <li>Asking Mail for an attachment by name missed: Mail's name can differ from the message's.</li>
+      <li>While Mail syncs it rewrites its index every second or two; reloads are now spaced out.</li>
+      <li>The mailbox holds a message of 4.2 GB. Reading such files whole took the indexer to 1.4 GB of memory; it and the server now read only the start: 153 MB at most.</li>
+      <li>A check against Python on all 63,182 real files found three parser bugs: a boundary written in pieces, no empty line after the headers, a nameless header line.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <h2>Search engines compared</h2>
+  <p>One search interface, several possible engines behind it. The server uses SQLite's full-text search today. The others were built or measured on the same 299 MB of mail text to decide what comes next.</p>
+  <div class="card">
+    <div class="table-scroll"><table>
+      <tr><th></th><th>SQLite FTS5, words <span class="muted">(in use)</span></th><th>Word index written in Blood</th><th>SQLite FTS5, trigram</th><th>Plain scan in Blood</th></tr>
+      <tr><td>Finds</td><td>whole words, <code>word*</code>, phrases</td><td>whole words</td><td>any part of a word</td><td>any part of a word</td></tr>
+      <tr><td>One lookup</td><td class="num">0.03–1.2 ms</td><td class="num">0.0001–0.04 ms</td><td class="num">0.5–3.7 ms</td><td class="num">31–54 ms</td></tr>
+      <tr><td>Build</td><td class="num">15 s with reading mail</td><td class="num">3.7 s</td><td class="num">52 s</td><td class="num">none</td></tr>
+      <tr><td>Size</td><td class="num">154 MB on disk</td><td class="num">83 MB in memory</td><td class="num">782 MB on disk</td><td class="num">299 MB in memory</td></tr>
+      <tr><td>Same results as FTS5 words</td><td></td><td>all but 0 to 7 messages per search</td><td>finds more, by design</td><td>finds more, by design</td></tr>
+    </table></div>
+    <p>The Blood word index is 25 to 100 times faster per lookup, but a lookup is a small part of a request: a body search over HTTP takes <span class="num" id="body-range">1.1 to 1.9 ms</span>, most of it filtering, ordering and cutting snippets. Recommendation: keep FTS5 as the default and add a scan mode for parts of words.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Still open</h2>
+  <div class="two">
+    <div class="card">
+      <h3>Not built yet</h3>
+      <ul>
+        <li>Folder roles from Mail's own folder list instead of folder names.</li>
+        <li>Text that HTML hides is still part of a message's text.</li>
+        <li>Attachment download through Mail was tried on Gmail only, not on Exchange.</li>
+        <li>Sending, moving, deleting: left out on purpose in this phase.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Try it</h2>
+  <pre>just build                 # out/applemaild
+out/applemaild             # serves http://127.0.0.1:8025, indexes in the background
+curl '127.0.0.1:8025/v1/search?q=invoice&amp;limit=5&amp;brief=1'
+just all                   # unit tests, read-only guard, end-to-end, real mailbox</pre>
+  <p class="muted">New agents start at <code>AGENTS.md</code>, which points to <code>docs/</code>: findings about Mail's store, the API, the architecture, testing, search engines and notes on Blood.</p>
+</section>
+<footer id="foot"></footer>
+</main>
+
+<script>
+// Every figure on the page comes from this block. Times are milliseconds.
+const DATA = /*DATA*/{
+ "tiles": [
+  {
+   "value": "0.11",
+   "unit": "ms",
+   "label": "50 newest messages"
+  },
+  {
+   "value": "0.12",
+   "unit": "ms",
+   "label": "one message with its text"
+  },
+  {
+   "value": "0.82",
+   "unit": "ms",
+   "label": "search in subjects"
+  },
+  {
+   "value": "1.21",
+   "unit": "ms",
+   "label": "search in all message text"
+  },
+  {
+   "value": "14",
+   "unit": "s",
+   "label": "to read and index all 63,174 messages"
+  },
+  {
+   "value": "0.3",
+   "unit": "s",
+   "label": "until a change in Mail is in the API"
+  }
+ ],
+ "rows": [
+  {
+   "name": "List accounts",
+   "ours": 0.184,
+   "ours_range": "p5 0.17, p95 0.19",
+   "published": [
+    1,
+    1
+   ],
+   "floor": [
+    0.02,
+    0.02
+   ],
+   "other": 189.214,
+   "other_text": "189"
+  },
+  {
+   "name": "50 newest messages",
+   "ours": 0.108,
+   "ours_range": "p5 0.10, p95 0.11",
+   "published": [
+    1,
+    5
+   ],
+   "floor": [
+    0.05,
+    0.05
+   ],
+   "other": 18370.083,
+   "other_once": true,
+   "other_label": "18 s",
+   "other_note": "One call took 18.4 s, so it was not repeated.",
+   "other_text": "18370 (one call)"
+  },
+  {
+   "name": "One message with its text",
+   "ours": 0.116,
+   "ours_range": "p5 0.11, p95 0.12",
+   "published": [
+    1,
+    3
+   ],
+   "floor": null,
+   "other": 16646.12,
+   "other_once": true,
+   "other_label": "17 s",
+   "other_note": "One call took 16.6 s, so it was not repeated.",
+   "other_text": "16646 (one call)"
+  },
+  {
+   "name": "Search in subjects",
+   "sub": "median of meeting, invoice, update",
+   "ours": 0.824,
+   "ours_range": "0.77 to 0.83 over the words",
+   "ours_text": "0.82",
+   "published": [
+    3,
+    12
+   ],
+   "floor": [
+    0.62,
+    8.45
+   ],
+   "other": 5838.935,
+   "other_text": "5839 (1 of 3 words)",
+   "other_note": "5.8 s median for “meeting”. The other 2 words took too long to repeat or did not answer in 60 s."
+  },
+  {
+   "name": "Search in message text",
+   "sub": "median of meeting, invoice, update",
+   "ours": 1.213,
+   "ours_range": "1.16 to 1.94 over the words",
+   "ours_text": "1.21",
+   "published": [
+    28,
+    28
+   ],
+   "floor": null,
+   "other": 60000,
+   "other_once": true,
+   "other_label": "no answer in 60 s",
+   "other_note": "The first call had not answered after 60 s and was stopped.",
+   "other_text": "no answer in 60 s",
+   "published_note": "imdinu only, with its own full-text index (73,500 messages, M4 Max). The others have no body search or time out."
+  },
+  {
+   "name": "Cold start",
+   "sub": "process start to first answer",
+   "ours": 82.92,
+   "ours_range": "p5 82.59, p95 84.35",
+   "ours_note": "It loads the whole index before it answers.",
+   "other": 551.666,
+   "other_text": "552"
+  }
+ ],
+ "tests": [
+  [
+   "Unit tests",
+   "invented strings and random bytes",
+   "157 pass",
+   "Each function does what it says. The mail and HTML parsers never crash on damaged input."
+  ],
+  [
+   "Read-only guard",
+   "the source code",
+   "passes",
+   "Nothing can send, move, delete or mark. Only one file may talk to Mail.app, and only to check for mail, save attachments or start it."
+  ],
+  [
+   "End to end",
+   "an invented Mail folder with 72 kinds of hard message",
+   "7,869 checks pass",
+   "Every field of every message, every attachment byte for byte, lists, filters, paging, conversations, search, the MCP tools, and 61 hostile requests that must not crash it."
+  ],
+  [
+   "Staying in step",
+   "the invented folder changing under the running server",
+   "33 checks pass",
+   "New mail, read and flag changes, moves, a partial file becoming whole and removals all reach the API by themselves."
+  ],
+  [
+   "Real mailbox",
+   "63,174 real messages, read-only",
+   "47 checks pass",
+   "Counts equal Mail's own index, search equals a plain scan, every file on disk can be fetched with the listed size. Prints counts only."
+  ]
+ ],
+ "tests_chip": "157 unit tests and 7,869 end-to-end checks pass",
+ "text": {
+  "body-range": "1.2 to 1.9 ms",
+  "brief-size": "190",
+  "full-size": "485"
+ },
+ "footer": "Benchmark run 2026-12-30 02:59 on Apple M4, 10 cores, 16 GB, macOS 27.2.1. Blood 0.0.26. Figures are medians; hover a mark for its spread."
+}/*END*/;
+
+const fmt = ms => ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + " s" : ms >= 100 ? ms.toFixed(0) + " ms" : ms >= 10 ? ms.toFixed(1) + " ms" : ms.toFixed(2) + " ms";
+const el = (tag, attrs = {}, text) => { const n = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; return n; };
+
+function tiles() {
+  const box = document.getElementById("tiles");
+  for (const t of DATA.tiles) {
+    const d = document.createElement("div"); d.className = "tile";
+    const b = document.createElement("b"); b.textContent = t.value + " "; const s = document.createElement("small"); s.textContent = t.unit; b.appendChild(s);
+    const l = document.createElement("span"); l.textContent = t.label;
+    d.append(b, l); box.appendChild(d);
+  }
+}
+
+function chart() {
+  const svg = document.getElementById("chart"), tip = document.getElementById("tip"), root = document.getElementById("viz");
+  const rows = DATA.rows, W = 980, left = 190, right = 30, top = 34, rowH = 54, H = top + rows.length * rowH + 14;
+  const lo = -2, hi = 5;   // 0.01 ms to 100 s
+  const x = ms => left + (Math.log10(ms) - lo) / (hi - lo) * (W - left - right);
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("width", W); svg.style.minWidth = "760px"; svg.style.maxWidth = "100%"; svg.style.height = "auto";
+  const ticks = [[0.01, "0.01 ms"], [0.1, "0.1 ms"], [1, "1 ms"], [10, "10 ms"], [100, "100 ms"], [1000, "1 s"], [10000, "10 s"], [100000, "100 s"]];
+  for (const [v, name] of ticks) {
+    svg.appendChild(el("line", { class: "grid", x1: x(v), x2: x(v), y1: top - 6, y2: H - 10 }));
+    svg.appendChild(el("text", { x: x(v), y: 16, "text-anchor": "middle" }, name));
+  }
+  const show = (evt, html) => { tip.innerHTML = html; tip.classList.add("on"); const r = root.getBoundingClientRect(); let px = evt.clientX - r.left + 12, py = evt.clientY - r.top + 12; if (px > r.width - 280) px = r.width - 280; tip.style.left = Math.max(4, px) + "px"; tip.style.top = py + "px"; };
+  const hide = () => tip.classList.remove("on");
+  const hit = (cx, cy, html) => { const h = el("circle", { class: "hit", cx, cy, r: 14, tabindex: 0 }); h.addEventListener("mousemove", e => show(e, html)); h.addEventListener("mouseleave", hide); h.addEventListener("focus", () => { const b = h.getBoundingClientRect(); show({ clientX: b.left, clientY: b.top }, html); }); h.addEventListener("blur", hide); svg.appendChild(h); };
+  rows.forEach((r, i) => {
+    const y = top + i * rowH + rowH / 2;
+    if (i) svg.appendChild(el("line", { class: "grid", x1: 0, x2: W, y1: y - rowH / 2, y2: y - rowH / 2 }));
+    svg.appendChild(el("text", { class: "row-name", x: 0, y: y - 2 }, r.name));
+    if (r.sub) svg.appendChild(el("text", { x: 0, y: y + 14 }, r.sub));
+    if (r.floor) {
+      const [a, b] = r.floor;
+      svg.appendChild(el("line", { x1: x(a), x2: x(a), y1: y - 9, y2: y + 9, stroke: "var(--floor)", "stroke-width": 2 }));
+      if (b > a) { svg.appendChild(el("line", { x1: x(b), x2: x(b), y1: y - 9, y2: y + 9, stroke: "var(--floor)", "stroke-width": 2 })); svg.appendChild(el("line", { x1: x(a), x2: x(b), y1: y, y2: y, stroke: "var(--floor)", "stroke-width": 1, "stroke-dasharray": "2 3" })); }
+      hit(x(Math.sqrt(a * b)), y, `<b>Raw SQLite on Mail's index</b><br>${b > a ? fmt(a) + " to " + fmt(b) : fmt(a)}. No server, no JSON: what the index alone costs.`);
+    }
+    if (r.published) {
+      const [a, b] = r.published;
+      svg.appendChild(el("line", { x1: x(a), x2: x(Math.max(b, a * 1.12)), y1: y, y2: y, stroke: "var(--series-3)", "stroke-width": 6, "stroke-linecap": "round" }));
+      hit(x(Math.sqrt(a * Math.max(b, a * 1.12))), y, `<b>Other servers, published</b><br>${b > a ? fmt(a) + " to " + fmt(b) : "about " + fmt(a)}. ${r.published_note || "From imdinu's benchmark page: 73,500 messages, M4 Max."}`);
+    }
+    if (r.other != null) {
+      const cx = x(Math.min(r.other, 99000));
+      if (r.other_once) svg.appendChild(el("circle", { cx, cy: y, r: 5, fill: "var(--surface)", stroke: "var(--series-2)", "stroke-width": 2 }));
+      else svg.appendChild(el("circle", { cx, cy: y, r: 6, fill: "var(--series-2)", stroke: "var(--surface)", "stroke-width": 2 }));
+      svg.appendChild(el("text", { class: "val", x: cx, y: y - 12, "text-anchor": cx > W - 90 ? "end" : "middle" }, r.other_label || fmt(r.other)));
+      hit(cx, y, `<b>mcp-apple-mail 3.3.0</b><br>${r.other_note || fmt(r.other) + ", median of 10 calls."}`);
+    }
+    const cx = x(r.ours);
+    svg.appendChild(el("circle", { cx, cy: y, r: 6, fill: "var(--series-1)", stroke: "var(--surface)", "stroke-width": 2 }));
+    svg.appendChild(el("text", { class: "val", x: cx, y: y - 12, "text-anchor": "middle" }, fmt(r.ours)));
+    hit(cx, y, `<b>applemaild</b><br>${fmt(r.ours)} median${r.ours_range ? ", " + r.ours_range : ""}.${r.ours_note ? " " + r.ours_note : ""}`);
+  });
+}
+
+function table() {
+  const t = document.getElementById("bench-table");
+  const head = ["Scenario", "applemaild", "mcp-apple-mail 3.3.0", "Others, published", "Raw SQLite", "applemaild vs mcp-apple-mail"];
+  const tr = document.createElement("tr"); head.forEach((h, i) => { const th = document.createElement("th"); th.textContent = h; if (i) th.className = "n"; tr.appendChild(th); }); t.appendChild(tr);
+  const range = r => r ? (r[1] > r[0] ? `${r[0]}–${r[1]}` : `${r[0]}`) : "n/a";
+  for (const r of DATA.rows) {
+    const row = document.createElement("tr");
+    // Two significant digits: the ratios are large and the slow side was often measured once.
+    const round2 = v => { const p = Math.pow(10, Math.max(0, Math.floor(Math.log10(v)) - 1)); return Math.round(v / p) * p; };
+    const times = r.other != null ? round2(r.other / r.ours).toLocaleString("en-US") + "×" : "";
+    const ratio = r.other == null ? "n/a" : r.other >= 60000 ? "more than " + times + " faster" : times + " faster" + (r.other_once ? " (one call)" : "");
+    const cells = [r.name + (r.sub ? " (" + r.sub + ")" : ""), r.ours_text || r.ours.toFixed(2), r.other_text || (r.other != null ? r.other.toFixed(0) : "n/a"), range(r.published), range(r.floor), ratio];
+    cells.forEach((c, i) => { const td = document.createElement("td"); td.textContent = c; if (i) td.className = "n"; row.appendChild(td); });
+    t.appendChild(row);
+  }
+}
+
+function tests() {
+  const t = document.getElementById("tests-table");
+  const tr = document.createElement("tr"); ["Layer", "Runs on", "Result", "What it proves"].forEach(h => { const th = document.createElement("th"); th.textContent = h; tr.appendChild(th); }); t.appendChild(tr);
+  for (const r of DATA.tests) { const row = document.createElement("tr"); r.forEach((c, i) => { const td = document.createElement("td"); td.textContent = c; if (i === 2) td.className = "num"; row.appendChild(td); }); t.appendChild(row); }
+  document.getElementById("chip-tests").textContent = DATA.tests_chip;
+  document.getElementById("foot").textContent = DATA.footer;
+  for (const [id, text] of Object.entries(DATA.text || {})) { const n = document.getElementById(id); if (n) n.textContent = text; }
+}
+tiles(); chart(); table(); tests();
+</script>
+</body>
+</html>

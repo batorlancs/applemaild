@@ -1,0 +1,6 @@
+Package {
+    name: "mimescan"
+    version: "0.1.0"
+    entry: "mimescan.main"
+    deps: [Dep { name: "mime", source: .Path { path: "vendor/mime" } }]
+}

@@ -1,0 +1,132 @@
+namespace applemaild
+
+// `applemaild google allow`: the user says yes once per account, on Google's own page in the
+// browser. Google sends the browser back to this Mac with a code, and the code is exchanged for
+// a lasting permission. No password is ever seen here.
+
+const BACK_PORT: u16 = 8029
+const API_PAGE: str = "https://console.cloud.google.com/apis/library/gmail.googleapis.com"
+
+struct Answer { code: str, over: bool, state: str }
+
+/// The page Google sends the browser back to.
+layer Landing(answer: view std.sync.Shared<std.sync.Mutex<Answer>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let q = req.query()
+        let said = std.sync.Shared.with_mutex(answer, { mut a =>
+            // Only the browser that was sent there knows `state`.
+            if (query_value(q, "state") ?? "") != a.state { return "This page was not opened by applemaild." }
+            a.over = true
+            a.code = query_value(q, "code") ?? ""
+            if a.code.len() == 0 { "Not allowed, so nothing changes. You can close this page." } else { "Done. You can close this page and go back to the terminal." }
+        })
+        http.Response.text(200, said)
+    }
+}
+
+fn random_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(32)? {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The allowed account, or what went wrong, in words for the user.
+fn allow_account(at: GoogleAt, page: str, file: str, address: str, show_only: bool) -> Result<Allowed, str> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let keys = try { std.json.decode<ClientFile>(text)?.installed } catch { std.json.Bad { .. } => return .Err("${file} is not the file Google gives for a \"Desktop app\"") }
+    let secret = try { random_hex()? } catch { _ => return .Err("the system gave no random bytes") }
+    let mine = try { random_hex()? } catch { _ => return .Err("the system gave no random bytes") }
+    let back = "http://127.0.0.1:${at.back_port}/"
+    let proof = base64_url(std.crypto.sha256(std.bytes.of_str(secret)))
+    let hint = if address.len() > 0 { "&login_hint=${escaped(address)}" } else { "" }
+    let url = "${page}?response_type=code&client_id=${escaped(keys.client_id)}&redirect_uri=${escaped(back)}&scope=${escaped(SCOPE)}&access_type=offline&prompt=consent&code_challenge=${proof}&code_challenge_method=S256&state=${mine}${hint}"
+    std.sys.Stdio.eprintln("Opening Google's page in the browser. If it does not open, go to:\n${url}")
+    if !show_only { let _ = open_page(url) }
+    let answer = std.sync.Shared.new_mutex(Answer { code: "", over: false, state: mine })
+    defer std.sync.Shared.release_mutex(move answer)
+    let until = std.perf.now_ns() + 600000000000
+    let served = try {
+        provide { Landing(answer) } {
+            http.serve_with(at.back_port, http.ServeOptions { tick_ms: .Some(200) }, { _ =>
+                if std.perf.now_ns() > until || std.sync.Shared.with_mutex(answer, { a => a.over }) { .Stop } else { .Continue }
+            })?
+        }
+        true
+    } catch { _ => false }
+    if !served { return .Err("port ${at.back_port} is in use") }
+    let code = std.sync.Shared.with_mutex(answer, { a => a.code.clone() })
+    if code.len() == 0 { return .Err("it was not allowed") }
+    try {
+        let r = token_request(at, "/token", "grant_type=authorization_code&code=${escaped(code)}&client_id=${escaped(keys.client_id)}&client_secret=${escaped(keys.client_secret)}&redirect_uri=${escaped(back)}&code_verifier=${secret}")?
+        if r.status != 200 { return .Err("Google refused the code (${r.status})") }
+        let t = r.json<Tokens>()?
+        let .Some(lasting) = t.refresh_token else { return .Err("Google gave no lasting permission") }
+        // The API may have been switched on a moment ago, or is about to be: wait five minutes.
+        let me = asked(http.ClientRequest.get("${at.mail}/gmail/v1/users/me/profile"), t.access_token)?
+        let tries: u64 = 0
+        while me.status == 403 && tries < 100 {
+            if tries == 0 {
+                let on = "${API_PAGE}?project=${escaped(keys.project_id ?? "")}&authuser=${escaped(address)}"
+                std.sys.Stdio.eprintln("Allowed. Now click Enable on the page that opens, and wait here a moment:\n${on}")
+                if !show_only { let _ = open_page(on) }
+            }
+            tries += 1
+            std.sys.Clock.sleep(std.time.seconds(3))
+            me = asked(http.ClientRequest.get("${at.mail}/gmail/v1/users/me/profile"), t.access_token)?
+        }
+        if me.status == 403 { return .Err("the Gmail API is not switched on in your Google project (403)") }
+        if me.status != 200 { return .Err("Gmail did not answer (${me.status})") }
+        .Ok(Allowed { address: me.json<Profile>()?.emailAddress, client_id: keys.client_id, client_secret: keys.client_secret, refresh_token: lasting })
+    } catch { _ => .Err("Google could not be reached") }
+}
+
+/// Allows one account with the key in `file`; false after saying what went wrong.
+fn allow_and_keep(cfg: Config, at: GoogleAt, file: str, address: str) -> bool needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let page = if at.fake { "${at.token}/auth" } else { ASK_PAGE }
+    match allow_account(at, page, file, address, at.fake) {
+        .Err(why) => { std.sys.Stdio.eprintln("applemaild: ${why}\nTo try again with the same key: applemaild google allow '${file}' ${address}"); false },
+        .Ok(who) => {
+            if address.len() > 0 && address.lower() != who.address.lower() { std.sys.Stdio.eprintln("Note: you allowed ${who.address}, not ${address}.") }
+            if !keep_google(cfg.data_dir, who.address, std.json.encode(who)) { std.sys.Stdio.eprintln("applemaild: could not keep the permission"); return false }
+            std.sys.Stdio.eprintln("${who.address} is allowed. The server starts asking within 5 seconds.\nYou can delete ${file}")
+            true
+        },
+    }
+}
+
+const GOOGLE_USAGE: str = "applemaild google allow FILE [ADDRESS]   let applemaild ask Google whether an account has new mail
+applemaild google list                   the accounts you allowed
+applemaild google forget ADDRESS         stop asking, and give the permission back
+"
+
+pub fn google_command(cfg: Config, at: GoogleAt, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let what = if args.len() > 1 { args[1].clone() } else { "" }
+    if what == "list" {
+        for a in allowed_accounts(cfg.data_dir) { std.sys.Stdio.write_out("${a.address}\n") ?? () }
+        return 0
+    }
+    if what == "forget" && args.len() > 2 {
+        for a in allowed_accounts(cfg.data_dir) {
+            if a.address != args[2] { continue }
+            let told = try { token_request(at, "/revoke", "token=${escaped(a.refresh_token)}")?.status == 200 } catch { _ => false }
+            let gone = forget_google(cfg.data_dir, a.address)
+            std.sys.Stdio.eprintln(if !gone { "applemaild: could not remove the file" } else if told { "Forgotten, and Google took the permission back." } else { "Forgotten here. Google did not confirm; see https://myaccount.google.com/connections" })
+            return if gone { 0 } else { 1 }
+        }
+        std.sys.Stdio.eprintln("applemaild: ${args[2]} is not allowed")
+        return 1
+    }
+    if what == "allow" && args.len() > 2 {
+        let address = if args.len() > 3 && args[3].contains("@") { args[3].clone() } else { "" }
+        return if allow_and_keep(cfg, at, args[2], address) { 0 } else { 1 }
+    }
+    std.sys.Stdio.write_out(GOOGLE_USAGE) ?? ()
+    2
+}

@@ -1,0 +1,100 @@
+namespace applemaild
+
+// `applemaild try-find`: runs the ranked search over a test database and prints which messages
+// it gives for each question, for `bench/find/run.py` to mark. The database is made by that
+// script. Prints ids and times only.
+
+fn percentile(took: Vec<u64>, p: u64) -> u64 {
+    if took.len() == 0 { return 0 }
+    let sorted = took.clone()
+    sorted.sort_unstable()
+    sorted[std.num.min(sorted.len() * p / 100, sorted.len() - 1)]
+}
+
+fn weight_given(given: Vec<str>, at: u64, fallback: f32) -> f32 {
+    if at >= given.len() { return fallback }
+    (std.num.parse_f64(given[at]) ?? fallback.to_f64()).to_f32()
+}
+
+/// Reads the `docs` table and builds the index over it.
+fn lab_index(db: sqlite3.Db) -> (FindIndex, Vec<str>) needs { sqlite3.Lib, std.tasks.Tasks } fails { sqlite3.Error } {
+    let b = FindBuilder.new()
+    let ids: Vec<str> = []
+    let docs: Vec<Doc> = []
+    let q = db.prepare("SELECT id, day, subject, people, files, text FROM docs ORDER BY rowid")?
+    while q.next()? {
+        docs.push(Doc { row: ids.len().to_i64(), day: q.int(1).to_u32(), subject: q.text(2), people: q.text(3), files: q.text(4), text: q.text(5) })
+        ids.push(q.text(0))
+        if docs.len() == 8192 { b.add(move docs); docs = [] }
+    }
+    q.finalize()
+    if docs.len() > 0 { b.add(move docs) }
+    (FindBuilder.done(move b), move ids)
+}
+
+pub fn try_find(db_path: str, questions: str, ways: str, most: u64) -> u8 needs { sqlite3.Lib, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let db = sqlite3.Db.open_read(db_path)?
+        let t0 = std.perf.now_ns()
+        let (x, ids) = lab_index(db)?
+        db.close()
+        std.sys.Stdio.eprintln("built in ${(std.perf.now_ns() - t0) / 1000000} ms: ${ids.len()} messages, ${x.word_at.len()} words, ${x.posts.len()} entries, ${(x.posts.len() * 4 + x.from.len() * 12 + x.blob.len() + x.loose_hash.len() * 12 + x.exact.len() * 16) / 1048576} MB")
+        // `fpt` or `fpt,0.35,0.7,5,1`: the kinds of matching, then the weights to try.
+        let given: Vec<str> = [w.clone() for w in ways.split(",")]
+        let w = all_ways()
+        let use = Ways {
+            forms: given[0].contains("f"), parts: given[0].contains("p"), typos: given[0].contains("t"),
+            beside: weight_given(given, 1, w.beside), whole: weight_given(given, 2, w.whole), long: weight_given(given, 3, w.long), part: weight_given(given, 4, w.part),
+        }
+        let took: Vec<u64> = []
+        let look_ns: u64 = 0
+        let asked_words: u64 = 0
+        let meant_words: u64 = 0
+        let entries: u64 = 0
+        for line in std.sys.Fs.read_text(questions)?.split("\n") {
+            if line.trim().len() == 0 { continue }
+            let c = std.json.Cursor.new(line)
+            let asks = ways_of_asking(c.field("q")?.as_str()?)
+            let found: Vec<Found> = []
+            let runs: Vec<u64> = []
+            for _ in 0..3 {
+                let t = std.perf.now_ns()
+                let (got, _) = x.search(asks, use, most, { _ => true })
+                found = got
+                runs.push(std.perf.now_ns() - t)
+            }
+            took.push(percentile(runs, 50))
+            // Where the time goes: finding the words, then adding up their messages.
+            for ask in asks {
+                let t = std.perf.now_ns()
+                let lists = x.meant(ask, use)
+                look_ns += std.perf.now_ns() - t
+                asked_words += ask.len()
+                for l in lists { meant_words += l.len(); for m in l { entries += x.count(m.word.to_u64()).to_u64() } }
+            }
+            let o = std.bytes.Bytes.new()
+            o.push_byte('{')
+            j_str(mut o, "id", c.field("id")?.as_str()?)
+            j_num(mut o, "us", percentile(runs, 50) / 1000)
+            open(mut o, "found", '[')
+            for f in found {
+                o.push_byte('"')
+                o.push_str(ids[f.doc.to_u64()])
+                o.push_str("\",")
+            }
+            close(mut o, ']')
+            close(mut o, '}')
+            finish(mut o)
+            o.push_byte('\n')
+            std.sys.Stdio.write_out(std.bytes.Bytes.into_str_lossy(move o)) ?? ()
+        }
+        let each = std.num.max(asked_words, 1)
+        std.sys.Stdio.eprintln("per word asked: ${look_ns / each / 1000} us to look it up, ${meant_words / each} words it may mean, ${entries / each} entries")
+        std.sys.Stdio.eprintln("${took.len()} questions: median ${percentile(took, 50) / 1000} us, slowest tenth ${percentile(took, 90) / 1000} us, slowest ${percentile(took, 100) / 1000} us")
+        0u8
+    } catch {
+        sqlite3.Error { message, .. } => { std.sys.Stdio.eprintln("try-find: ${message}"); 1u8 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("try-find: cannot read ${path}"); 1u8 },
+        _ => { std.sys.Stdio.eprintln("try-find: a question is not valid"); 1u8 },
+    }
+}

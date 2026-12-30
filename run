@@ -1,0 +1,28 @@
+#!/bin/sh
+# Build applemaild, install it as ~/.local/bin/applemaild and restart its service. Logs go to
+# /tmp/applemaild.log.
+cd "$(dirname "$0")" || exit 1
+PATH="$HOME/.blood/bin:$PATH"
+mkdir -p out
+# A refused build leaves the old program in out/, so its exit code decides, not the file.
+blood build applemaild.main --release -o out/applemaild || exit 1
+
+bin="$HOME/.local/bin/applemaild"
+label="gui/$(id -u)/com.gergelybator.applemaild"
+mkdir -p "$(dirname "$bin")"
+install -m 755 out/applemaild "$bin" || exit 1
+
+# macOS ties Full Disk Access to the signature. Signed with the same certificate every time,
+# the program keeps the permission across builds. The certificate is the one that `pick`
+# makes (~/code/pick/setup-signing); another one can be named in APPLEMAILD_SIGN.
+cert="${APPLEMAILD_SIGN:-pick-dev}"
+if ! security find-identity -p codesigning | grep -q "\"$cert\"" ||
+    ! codesign --force --sign "$cert" --identifier com.gergelybator.applemaild "$bin" 2>/dev/null; then
+    echo "applemaild: not signed with $cert; give it Full Disk Access again after this build"
+fi
+
+if launchctl print "$label" >/dev/null 2>&1; then
+    launchctl kickstart -k "$label" && echo "applemaild restarted (LaunchAgent)"
+else
+    echo "applemaild installed; its LaunchAgent is not loaded, start it by hand with: applemaild"
+fi

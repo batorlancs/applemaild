@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>applemaild speed verdict</title>
+<meta name="claude:search" content="A short, phone-friendly verdict on how fast applemaild is, a read-only local server for Apple Mail. It says whether the speed is good, shows how many times faster it is than other Apple Mail servers with bars for each question, marks the numbers that matter most, and compares four search engines. One narrow column of cards with bar charts.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Schibsted+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one column of 40rem made for a phone. Verdict first, then one card per question
+   with the multiple as the headline and three bars under it, then the search engines.
+   Figures come from bench/results/2026-12-30-0259-compare.json and experiments/search-engines. */
+:root {
+  --bg: #f1f3f6;
+  --surface: #ffffff;
+  --ink: #171a1f;
+  --muted: #5b6470;
+  --line: #dde2e8;
+  --accent: #1b64be;
+  --soft: #e8eef7;
+  --track: #eef1f5;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --neutral: #8a929c;
+  --good: #0aac23;
+  --warn: #c98a00;
+  --display: "Schibsted Grotesk", "IBM Plex Sans", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #101214; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #2e3238;
+    --accent: #6aabf1; --soft: #1f2732; --track: #24272b; --series-1: #338ced; --series-2: #e76624;
+    --series-3: #00a888; --neutral: #7d8590; --warn: #fbb315; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #101214; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #2e3238;
+  --accent: #6aabf1; --soft: #1f2732; --track: #24272b; --series-1: #338ced; --series-2: #e76624;
+  --series-3: #00a888; --neutral: #7d8590; --warn: #fbb315; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.5 var(--body); }
+main { max-width: 40rem; margin: 0 auto; padding: 1.5rem 1rem 3.5rem; display: flex; flex-direction: column; gap: 2.25rem; }
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(1.7rem, 7vw, 2.3rem); line-height: 1.1; font-weight: 700; }
+h2 { font-size: 1.35rem; line-height: 1.2; font-weight: 600; }
+h3 { font-size: 1.08rem; line-height: 1.25; font-weight: 600; }
+p { margin: 0; }
+a { color: var(--accent); }
+code, .num { font-family: var(--mono); font-size: 0.92em; font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.small { font-size: 0.88rem; }
+header, section { display: flex; flex-direction: column; gap: 0.9rem; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; display: flex; flex-direction: column; gap: 0.75rem; }
+.stack { display: flex; flex-direction: column; gap: 0.75rem; }
+
+/* Pills: state is said in words and carries a mark, never colour alone. */
+.pill { display: inline-flex; align-items: center; gap: 0.4rem; align-self: flex-start; padding: 0.2rem 0.65rem; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-size: 0.85rem; font-weight: 500; }
+.pill svg { width: 0.95rem; height: 0.95rem; flex: none; }
+.pill.good svg { color: var(--good); }
+.pill.star { background: var(--soft); border-color: transparent; }
+.pill.star svg { color: var(--accent); }
+.pill.warn svg { color: var(--warn); }
+.pill.no svg { color: var(--neutral); }
+
+/* Verdict rows */
+.verdict { display: flex; flex-direction: column; gap: 0; padding: 0; overflow: hidden; }
+.verdict > div { padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.15rem; border-top: 1px solid var(--line); }
+.verdict > div:first-child { border-top: 0; }
+.verdict b { font: 600 1.55rem/1.15 var(--display); letter-spacing: -0.01em; }
+.verdict span { font-size: 0.95rem; }
+.verdict em { font-style: normal; font-size: 0.82rem; color: var(--muted); }
+
+/* Strip chart: 0 to 100 ms, linear */
+.strip { position: relative; height: 34px; margin-top: 0.4rem; background: var(--track); border-radius: 6px; }
+.strip i { position: absolute; top: 0; bottom: 0; display: block; }
+.strip .ours { left: 0; background: var(--series-1); border-radius: 6px 3px 3px 6px; min-width: 5px; }
+.strip .pub { background: var(--series-3); opacity: 0.55; border-radius: 3px; }
+.strip .pub28 { background: var(--series-3); width: 5px; border-radius: 3px; }
+.strip .frame { width: 0; border-left: 2px dashed var(--ink); }
+.strip .off { right: 0; width: 16px; background: var(--series-2); border-radius: 3px 6px 6px 3px; clip-path: polygon(0 0, 55% 0, 100% 50%, 55% 100%, 0 100%); }
+.axis { position: relative; height: 1.1rem; font: 400 0.72rem var(--mono); color: var(--muted); }
+.axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.axis span:first-child { transform: none; }
+.axis span:last-child { transform: translateX(-100%); }
+.keys { display: flex; flex-direction: column; gap: 0.5rem; font-size: 0.9rem; }
+.keys div { display: grid; grid-template-columns: 1rem 1fr; gap: 0.55rem; align-items: start; }
+.keys i { width: 0.8rem; height: 0.8rem; border-radius: 3px; margin-top: 0.32rem; display: block; }
+.keys .k-frame { width: 0; height: 0.95rem; border-left: 2px dashed var(--ink); border-radius: 0; margin-left: 0.35rem; margin-top: 0.25rem; }
+
+/* Question cards */
+.multi { display: flex; flex-direction: column; gap: 0.1rem; }
+.multi b { font: 700 1.75rem/1.1 var(--display); letter-spacing: -0.015em; }
+.multi span { font-size: 0.9rem; color: var(--muted); }
+.bars { display: flex; flex-direction: column; gap: 0.7rem; }
+.row { display: flex; flex-direction: column; gap: 0.3rem; }
+.row .lab { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem; font-size: 0.86rem; }
+.row .lab span:first-child { color: var(--muted); }
+.row .lab .num { font-weight: 500; white-space: nowrap; }
+.track { position: relative; height: 12px; background: var(--track); border-radius: 0 4px 4px 0; }
+.bar { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 4px 4px 0; min-width: 4px; }
+.bar.s1 { background: var(--series-1); }
+.bar.s2 { background: var(--series-2); }
+.bar.s3 { background: var(--series-3); }
+.bar.s3.range { opacity: 0.4; }
+.bar.n { background: var(--neutral); }
+.bar.off { width: 100%; border-radius: 0; background: linear-gradient(90deg, var(--series-2) calc(100% - 24px), var(--surface) calc(100% - 24px), var(--surface) calc(100% - 21px), var(--series-2) calc(100% - 21px)); clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 50%, calc(100% - 9px) 100%, 0 100%); }
+.row .foot { font-size: 0.8rem; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; font-size: 0.84rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
+.legend i { width: 0.75rem; height: 0.75rem; border-radius: 3px; display: inline-block; }
+
+/* Small facts */
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+.fact { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 0.8rem 0.9rem; display: flex; flex-direction: column; gap: 0.2rem; }
+.fact b { font: 500 1.4rem/1.15 var(--mono); font-variant-numeric: tabular-nums; }
+.fact b small { font-size: 0.85rem; font-weight: 400; color: var(--muted); }
+.fact span { font-size: 0.84rem; color: var(--muted); }
+ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.45rem; }
+.engine h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.engine dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0.3rem 0.8rem; font-size: 0.9rem; }
+.engine dt { color: var(--muted); }
+.engine dd { margin: 0; }
+footer { font-size: 0.84rem; color: var(--muted); display: flex; flex-direction: column; gap: 0.5rem; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <span class="pill good"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>Verdict: good</span>
+  <h1>applemaild is fast. Every request measured takes under 2 milliseconds.</h1>
+  <p>It beats every other Apple Mail server I could find numbers for. Against mcp-apple-mail the gap is enormous. Against the fastest ones it is real, but too small to feel on a single request.</p>
+  <div class="card verdict" id="verdict"></div>
+</header>
+
+<section>
+  <h2>What counts as good</h2>
+  <p>A person notices a wait from about 100 ms. One frame on a screen lasts 16.7 ms: an answer inside one frame lets a client search again on every key you press. This strip is 100 ms wide.</p>
+  <div class="card">
+    <div>
+      <div class="strip" role="img" aria-label="Strip from 0 to 100 milliseconds. applemaild's requests take 0.1 to 1.9 ms. One screen frame is 16.7 ms. Other servers publish 1 to 12 ms, and 28 ms for text search. mcp-apple-mail takes 189 ms or more, off the strip.">
+        <i class="pub" style="left:1%;width:11%"></i>
+        <i class="ours" style="width:1.9%"></i>
+        <i class="frame" style="left:16.7%"></i>
+        <i class="pub28" style="left:28%"></i>
+        <i class="off"></i>
+      </div>
+      <div class="axis"><span style="left:0">0</span><span style="left:25%">25</span><span style="left:50%">50</span><span style="left:75%">75</span><span style="left:100%">100 ms</span></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:var(--series-1)"></i><span><b>applemaild, every request:</b> <span class="num">0.1 to 1.9 ms</span>. The thin blue edge on the left.</span></div>
+      <div><i class="k-frame"></i><span><b>One screen frame:</b> <span class="num">16.7 ms</span>. applemaild's slowest search uses 12% of it.</span></div>
+      <div><i style="background:var(--series-3)"></i><span><b>Four other servers, as they publish:</b> <span class="num">1 to 12 ms</span>, and <span class="num">28 ms</span> for text search. Also fast enough for a person.</span></div>
+      <div><i style="background:var(--series-2)"></i><span><b>mcp-apple-mail:</b> <span class="num">189 ms</span> to over a minute. Far off this strip.</span></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Question by question</h2>
+  <p>The big number is how many times faster applemaild is than the other servers' published numbers. Each chart is as wide as the slowest of those.</p>
+  <div class="legend">
+    <span><i style="background:var(--series-1)"></i>applemaild, measured here</span>
+    <span><i style="background:var(--series-3)"></i>other servers, published</span>
+    <span><i style="background:var(--series-2)"></i>mcp-apple-mail, measured here</span>
+  </div>
+  <div class="stack" id="questions"></div>
+</section>
+
+<section>
+  <h2>Useful numbers with nothing to compare to</h2>
+  <div class="facts">
+    <div class="fact"><b>0.3 <small>s</small></b><span>until a new, read or moved message in Mail shows in the API</span></div>
+    <div class="fact"><b>14 <small>s</small></b><span>to read and index all 63,174 messages from nothing</span></div>
+    <div class="fact"><b>153 <small>MB</small></b><span>most memory the indexer uses, with a 4.2 GB message in the mailbox</span></div>
+    <div class="fact"><b>61<small>%</small></b><span>smaller lists for agents: 190 bytes a message, not 485</span></div>
+  </div>
+</section>
+
+<section>
+  <h2>Where it is not better</h2>
+  <div class="card">
+    <ul>
+      <li><b>The four fast servers were not run on this Mac.</b> Their numbers come from one public benchmark page, on a faster Mac with 73,500 messages. Running <code>bench/setup.sh</code> and then <code>just bench</code> replaces them with measured ones.</li>
+      <li><b>A bare database query is faster for the simple questions.</b> Reading Mail's index with no server at all takes 0.05 ms for a folder; applemaild takes 0.11 ms, because it answers over HTTP. Nothing that is a server can go under that.</li>
+      <li><b>Downloading an attachment waits for Mail.</b> A file Mail has not fetched yet took 3 s, and 29 s when Mail was busy.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <h2>The search engines</h2>
+  <span class="pill good"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>Replaced by a ranked search in Blood</span>
+  <p><b>This part is out of date.</b> It compared speed only. A later test of how well each engine finds the right mail changed the choice: see <a href="https://claude.ai/artifact/SDPea41SzCXxCVyGUsbE3U">the search verdict</a>. What follows is the first comparison.</p>
+  <p>Four ways to search the same 299 MB of mail text. The word index written in Blood is the fastest by far, but it saves about a millisecond on a request at most, so it is not needed yet. The plain scan is the useful addition: it finds parts of words.</p>
+  <div class="card" id="engine-charts"></div>
+  <div class="stack" id="engines"></div>
+</section>
+
+<footer>
+  <p>Measured on 30 December 2026 on an Apple M4 with 16 GB, against a real mailbox of 63,174 messages. Each figure is the median of 10 calls after 5 warm-up calls. mcp-apple-mail's slow answers were measured once.</p>
+  <p><a href="https://claude.ai/artifact/DKrcPCB8Sa1EPYzjydZob3">The full build report</a> has every number, the tests and what is still open.</p>
+</footer>
+
+</main>
+<script>
+const CHECK = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
+const STAR = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.3l2 4.3 4.7.6-3.5 3.2.9 4.7L8 11.8l-4.1 2.3.9-4.7L1.3 6.2 6 5.6z"/></svg>';
+const NEXT = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
+const DASH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8h9"/></svg>';
+
+// Milliseconds. ours and other: measured on this Mac. pub: lowest and highest published figure
+// of the four other servers. other for text search is the 60 s limit it did not answer within.
+const QUESTIONS = [
+  { title: "Search all mail text", star: true, ours: 1.213, pub: [28, 28], other: 60000, noAnswer: true,
+    pubName: "the one other server with text search, published",
+    why: "Type a word, get every message that holds it. A client does this on each key press, an agent to find the mail about a topic." },
+  { title: "Open a folder", star: true, ours: 0.108, pub: [1, 5], other: 18370,
+    why: "The 50 newest messages. Every screen of a client starts with this." },
+  { title: "Open one message", star: true, ours: 0.116, pub: [1, 3], other: 16646,
+    why: "One message with its text and its list of files." },
+  { title: "Search in subjects", ours: 0.824, pub: [3, 12], other: 5839,
+    otherNote: "for one of three words; the other two took over 20 s",
+    why: "A word in the subject line, over all accounts." },
+  { title: "List accounts", ours: 0.184, pub: [1, 1], other: 189,
+    why: "Asked once when a client starts." },
+  { title: "Start-up", ours: 82.92, pub: null, other: 552,
+    why: "From starting the program to its first answer. It loads Mail's whole index into memory in that time." },
+];
+
+const ms = v => v >= 10000 ? Math.round(v / 1000) + " s" : v >= 1000 ? (v / 1000).toFixed(1) + " s" : v >= 10 ? Math.round(v) + " ms" : v.toFixed(2) + " ms";
+const sig2 = v => { const p = Math.pow(10, Math.max(0, Math.floor(Math.log10(v)) - 1)); return Math.round(v / p) * p; };
+const times = v => (v < 10 ? String(Math.round(v * 10) / 10) : sig2(v).toLocaleString("en-US")) + "×";
+const less = (ours, other) => Math.round((1 - ours / other) * 100) + "%";
+const span = (a, b, f) => a === b ? f(a) : f(a) + " to " + f(b);
+
+function question(q) {
+  const scale = q.pub ? q.pub[1] : q.other;
+  const pct = v => Math.max(v / scale * 100, 1.2).toFixed(2) + "%";
+  let head, sub, rows = "";
+  rows += `<div class="row"><div class="lab"><span>applemaild</span><span class="num">${ms(q.ours)}</span></div><div class="track"><div class="bar s1" style="width:${pct(q.ours)}"></div></div></div>`;
+  if (q.pub) {
+    const [lo, hi] = q.pub;
+    head = span(lo / q.ours, hi / q.ours, times) + " faster";
+    sub = span(lo, hi, v => less(q.ours, v)) + " less time than the other servers publish";
+    const value = lo === hi ? `${lo} ms` : `${lo} to ${hi} ms`;
+    rows += `<div class="row"><div class="lab"><span>${q.pubName || "four other servers, published"}</span><span class="num">${value}</span></div><div class="track">${lo === hi ? "" : `<div class="bar s3 range" style="width:100%"></div>`}<div class="bar s3" style="width:${pct(lo)}"></div></div></div>`;
+    const longer = sig2(q.other / scale).toLocaleString("en-US");
+    const value2 = q.noAnswer ? "no answer in 60 s" : ms(q.other);
+    const foot = (q.noAnswer ? `More than ${longer} times the width of this chart. applemaild is more than ${times(q.other / q.ours)} faster.` : `${longer} times the width of this chart. applemaild is ${times(q.other / q.ours)} faster`) + (q.otherNote ? `, ${q.otherNote}.` : q.noAnswer ? "" : ".");
+    rows += `<div class="row"><div class="lab"><span>mcp-apple-mail</span><span class="num">${value2}</span></div><div class="track"><div class="bar off"></div></div><div class="foot">${foot}</div></div>`;
+  } else {
+    head = times(q.other / q.ours) + " faster";
+    sub = less(q.ours, q.other) + " less time than mcp-apple-mail; the others publish no figure";
+    rows += `<div class="row"><div class="lab"><span>mcp-apple-mail</span><span class="num">${ms(q.other)}</span></div><div class="track"><div class="bar s2" style="width:100%"></div></div></div>`;
+  }
+  return `<div class="card">
+    ${q.star ? `<span class="pill star">${STAR}Matters most</span>` : ""}
+    <div><h3>${q.title}</h3><p class="muted small">${q.why}</p></div>
+    <div class="multi"><b>${head}</b><span>${sub}</span></div>
+    <div class="bars">${rows}</div>
+  </div>`;
+}
+document.getElementById("questions").innerHTML = QUESTIONS.map(question).join("");
+
+// The three lines of the verdict, from the same figures.
+const mail = QUESTIONS.filter(q => q.pub);
+const vsPub = mail.flatMap(q => q.pub.map(p => p / q.ours));
+const vsOther = mail.filter(q => !q.noAnswer).map(q => q.other / q.ours);
+const SLOWEST = 1.94; // applemaild's slowest measured request: text search for the commonest word
+document.getElementById("verdict").innerHTML = `
+  <div><b>${times(Math.min(...vsOther))} to ${times(Math.max(...vsOther))} faster</b><span>than mcp-apple-mail</span><em>Both measured on this Mac, same mailbox. You feel this one: seconds become nothing.</em></div>
+  <div><b>${times(Math.min(...vsPub))} to ${times(Math.max(...vsPub))} faster</b><span>than the four fastest other servers</span><em>${less(1, Math.min(...vsPub))} to ${less(1, Math.max(...vsPub))} less time. Their numbers are published ones from another Mac, so read this as a strong sign, not a proof.</em></div>
+  <div><b>${times(100 / SLOWEST)} to ${times(100 / Math.min(...mail.map(q => q.ours)))} under</b><span>the 100 ms a person starts to notice</span><em>This is the answer to "is it good": no request comes near a wait you could feel.</em></div>`;
+
+// Search engines: one small bar chart per measure, the same engine order in each.
+const ENGINES = [
+  { name: "SQLite word search", short: "SQLite words", pill: ["good", CHECK, "In use"], lookup: 1.2, size: 154, where: "on disk", build: 14, buildNote: "with reading all mail",
+    finds: "Whole words, starts of words, exact phrases.", misses: "The middle of a word.", verdict: "Fast, small, and the only one with phrases. Stays the default." },
+  { name: "Word index written in Blood", short: "Blood word index", pill: ["no", DASH, "Fastest, not needed yet"], lookup: 0.04, size: 83, where: "in memory", build: 3.7,
+    finds: "Whole words. The same messages as SQLite, give or take 0 to 7 per search.", misses: "Phrases, starts of words, the middle of a word.", verdict: "25 to 100 times faster per lookup. But a whole search request takes 1.2 to 1.9 ms, so this saves about 1 ms at most and costs 83 MB of memory. Worth another look if the mailbox grows a lot." },
+  { name: "Plain scan in Blood", short: "Plain scan", pill: ["star", NEXT, "Add next"], lookup: 54, size: 299, where: "in memory", build: 0,
+    finds: "Any run of letters: half a name, a part number, the end of a word.", misses: "Nothing that is in the text.", verdict: "45 times slower than SQLite and still under one tenth of a second. Needs no index. The right second mode for when a word search finds nothing." },
+  { name: "SQLite trigram index", short: "SQLite trigram", pill: ["no", DASH, "Rejected"], lookup: 3.7, size: 782, where: "on disk", build: 52,
+    finds: "Any run of 3 letters or more. The same messages as the plain scan in 7 of 7 searches.", misses: "Runs of 1 or 2 letters.", verdict: "Quick to ask, but 5 times the disk and 52 s to build. The plain scan finds the same without either." },
+];
+const CHARTS = [
+  { title: "Time for one lookup", note: "slowest word tried; all four are under what a person notices", get: e => e.lookup, fmt: e => (e.lookup < 1 ? e.lookup.toFixed(2) : e.lookup) + " ms" },
+  { title: "Space it takes", note: "", get: e => e.size, fmt: e => e.size + " MB " + e.where },
+  { title: "Time to build", note: "", get: e => e.build, fmt: e => e.build === 0 ? "nothing to build" : e.build + " s" + (e.buildNote ? ", " + e.buildNote : "") },
+];
+document.getElementById("engine-charts").innerHTML = CHARTS.map(c => {
+  const max = Math.max(...ENGINES.map(c.get));
+  return `<div class="bars"><div><h3>${c.title}</h3>${c.note ? `<p class="muted small">${c.note}</p>` : ""}</div>` + ENGINES.map((e, i) =>
+    `<div class="row"><div class="lab"><span>${e.short}</span><span class="num">${c.fmt(e)}</span></div><div class="track">${c.get(e) === 0 ? "" : `<div class="bar ${i === 0 ? "s1" : "n"}" style="width:${Math.max(c.get(e) / max * 100, 1.2).toFixed(2)}%"></div>`}</div></div>`).join("") + `</div>`;
+}).join(`<hr style="border:0;border-top:1px solid var(--line);margin:0.3rem 0">`) + `<p class="muted small">Shorter is better in all three. Blue is the engine in use.</p>`;
+document.getElementById("engines").innerHTML = ENGINES.map(e => `<div class="card engine">
+  <h3>${e.name}</h3><span class="pill ${e.pill[0]}">${e.pill[1]}${e.pill[2]}</span>
+  <dl><dt>Finds</dt><dd>${e.finds}</dd><dt>Misses</dt><dd>${e.misses}</dd></dl>
+  <p class="small">${e.verdict}</p></div>`).join("");
+</script>
+</body>
+</html>

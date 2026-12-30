@@ -1,0 +1,348 @@
+namespace applemaild
+
+// applemaild's own store: the text of every message and a full-text index over it. It is an
+// index of what Mail holds, not a copy of the mail: delete the file and `applemaild index`
+// builds it again. Only this file opens a database for writing.
+
+pub const INDEXED_FULL: u8 = 1
+pub const INDEXED_PARTIAL: u8 = 2
+pub const NO_FILE: u8 = 3
+pub const UNREADABLE: u8 = 4
+
+/// The longest text kept for one message, in bytes.
+const TEXT_CAP: u64 = 1048576
+
+/// Raise this when a table changes shape: a store made by an older version is emptied and
+/// read again.
+const VERSION: i64 = 3
+
+const START: [str; 3] = [
+    "PRAGMA journal_mode = WAL",
+    "PRAGMA synchronous = NORMAL",
+    "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+]
+
+const EMPTY: [str; 3] = ["DROP TABLE IF EXISTS body", "DROP TABLE IF EXISTS texts", "DROP TABLE IF EXISTS fts"]
+
+const SCHEMA: [str; 4] = [
+    // What was read, one small row per message, apart from the texts so it is quick to scan.
+    "CREATE TABLE IF NOT EXISTS body (rowid INTEGER PRIMARY KEY, state INTEGER NOT NULL, fsize INTEGER NOT NULL, source TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS texts (rowid INTEGER PRIMARY KEY, text TEXT NOT NULL, names TEXT NOT NULL DEFAULT '')",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body, files, content='', contentless_delete=1, tokenize='unicode61')",
+    "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema', 3)",
+]
+
+fn run_all(db: sqlite3.Db, statements: [str]) needs { sqlite3.Lib } fails { sqlite3.Error } {
+    for sql in statements {
+        // A pragma answers with a row; `run` takes that as done.
+        let st = db.prepare(sql)?
+        st.run()?
+        st.finalize()
+    }
+}
+
+pub fn store_path(data_dir: str) -> str {
+    "${data_dir}/store.db"
+}
+
+/// Opens the store for the indexer, and creates it when it is new.
+pub fn open_store(data_dir: str) -> sqlite3.Db needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let _ = try { make_own_dir(data_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let db = sqlite3.Db.open_write(store_path(data_dir))?
+    run_all(db, START)?
+    if (db.int("SELECT v FROM meta WHERE k = 'schema'") ?? 0) != VERSION { run_all(db, EMPTY)? }
+    run_all(db, SCHEMA)?
+    db
+}
+
+/// One message to read, found by the main thread.
+pub struct Job {
+    pos: u64
+    rowid: i64
+    path: str
+    partial: bool
+    had_row: bool
+    size: u64
+}
+
+/// What a worker made of one message file.
+pub struct Extracted {
+    pos: u64
+    rowid: i64
+    state: u8
+    fsize: u64
+    source: str
+    text: str
+    folded: str
+    /// The names of its files, one on a line.
+    names: str
+    had_row: bool
+    /// The message's attachments, as a list shows their number.
+    files: u64
+}
+
+fn capped(text: str) -> str {
+    if text.len() <= TEXT_CAP { return text.clone() }
+    text[0..text.floor_char_boundary(TEXT_CAP)].clone()
+}
+
+/// The most of one message file the indexer reads. The text of a message comes before its
+/// attachments, so the start is enough, and one 500 MB message cannot fill the memory.
+const READ_CAP: u64 = 33554432
+
+/// Reads a file, or its first `READ_CAP` bytes when it is longer.
+pub fn read_head(path: str, size: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    if size <= READ_CAP {
+        return try { std.sys.Fs.read_into(path, mut into)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return false }
+    let got = try { let _ = std.sys.Fs.read_at(fd, 0, READ_CAP, mut into)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd) ?? ()
+    got
+}
+
+/// The names of a message's files, one on a line, so mail can be found by an attachment.
+fn file_names(msg: mime.Message) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in files_of(msg) {
+        let p = msg.parts[f.part]
+        let name = p.name
+        // The pictures of a signature or a newsletter say nothing about the message.
+        if name.len() == 0 || (is_inline(p) && p.kind.starts_with("image/")) { continue }
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_str(name)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Reads one message file and takes its text out. Never fails: a file that cannot be read or
+/// is not a message is marked so, and is not tried again until it changes.
+pub fn extract(job: Job) -> Extracted needs { std.sys.Fs } {
+    let file = std.bytes.Bytes.new()
+    let read = read_head(job.path, job.size, mut file)
+    let bad = Extracted { pos: job.pos, rowid: job.rowid, state: UNREADABLE, fsize: file.len(), source: "none", text: "", folded: "", names: "", had_row: job.had_row, files: 0 }
+    if !read { return bad }
+    let .Some((from, to)) = mime.emlx_message(file.view_of()) else { return bad }
+    let src: [u8] = file.view_range(from, to)
+    let msg = mime.parse(src)
+    let (text, source) = readable_text(src, msg, false)
+    let kept = capped(text)
+    let folded = fold(kept)
+    Extracted {
+        pos: job.pos, rowid: job.rowid, state: if job.partial { INDEXED_PARTIAL } else { INDEXED_FULL },
+        fsize: file.len(), source, text: kept, folded, names: file_names(msg), had_row: job.had_row, files: own_file_count(msg),
+    }
+}
+
+pub struct IndexReport {
+    messages: u64
+    indexed: u64
+    no_file: u64
+    removed: u64
+    left: u64
+    bytes: u64
+    ns: u64
+}
+
+fn people_of(s: Snapshot, i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if s.sender[i] != NONE { out.push_str(s.addr_fold[s.sender[i].to_u64()]) }
+    let r = s.recip_from[i].to_u64()
+    while r < s.recip_from[i + 1].to_u64() {
+        if s.recip_addr[r] != NONE {
+            out.push_byte('\n')
+            out.push_str(s.addr_fold[s.recip_addr[r].to_u64()])
+        }
+        r += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Brings the store up to date with Mail: reads the messages it has not read, reads again the
+/// ones whose file has changed (a partial file that became whole, a file that arrived), and
+/// forgets the ones Mail no longer has. At most `limit` messages in one run; 0 for all.
+pub fn index_once(cfg: Config, limit: u64, quiet: bool) -> IndexReport needs { sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { sqlite3.Error } {
+    let t0 = std.perf.now_ns()
+    let s = Snapshot.load(cfg.index, cfg.accounts_db)?
+    let db = open_store(cfg.data_dir)?
+    defer db.close()
+    let report = IndexReport { messages: s.len(), indexed: 0, no_file: 0, removed: 0, left: 0, bytes: 0, ns: 0 }
+
+    // What the store already knows, by Mail's row number.
+    let known: Vec<u8> = Vec.filled<u8>(s.by_rowid.len(), 0)
+    let gone: Vec<i64> = []
+    let q = db.prepare("SELECT rowid, state FROM body")?
+    while q.next()? {
+        let row = q.int(0)
+        if row >= 0 && row.to_u64() < known.len() && s.by_rowid[row.to_u64()] != NONE {
+            known[row.to_u64()] = std.num.clamp(q.int(1), 0, 255).to_u8()
+        } else {
+            gone.push(row)
+        }
+    }
+    q.finalize()
+
+    // A run that died left the rows it was working on. Mark them, so one bad message cannot
+    // stop the index for good.
+    let q = db.prepare("SELECT v FROM meta WHERE k = 'working'")?
+    let poisoned: Vec<i64> = []
+    if q.next()? {
+        for part in q.text(0).split(",") {
+            let row = std.num.parse_i64(part) ?? -1
+            if row >= 0 { poisoned.push(row) }
+        }
+    }
+    q.finalize()
+    let put_body = db.prepare("INSERT OR REPLACE INTO body (rowid, state, fsize, source, files) VALUES (?1, ?2, ?3, ?4, ?5)")?
+    let put_text = db.prepare("INSERT OR REPLACE INTO texts (rowid, text, names) VALUES (?1, ?2, ?3)")?
+    let drop_text = db.prepare("DELETE FROM texts WHERE rowid = ?1")?
+    let put_fts = db.prepare("INSERT INTO fts (rowid, subject, people, body, files) VALUES (?1, ?2, ?3, ?4, ?5)")?
+    let drop_fts = db.prepare("DELETE FROM fts WHERE rowid = ?1")?
+    let drop_body = db.prepare("DELETE FROM body WHERE rowid = ?1")?
+    let set_working = db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('working', ?1)")?
+    if poisoned.len() > 1 {
+        // More than one was open: none is known to be the bad one. Take them one at a time.
+        set_working.bind_text(1, "")
+        set_working.run()?
+        set_working.reset()
+    }
+    let alone = poisoned.len() > 1
+    if poisoned.len() == 1 {
+        let row = poisoned[0]
+        put_body.bind_int(1, row)
+        put_body.bind_int(2, UNREADABLE.to_i64())
+        put_body.bind_int(3, 0)
+        put_body.bind_text(4, "none")
+        put_body.bind_int(5, 0)
+        put_body.run()?
+        put_body.reset()
+        if row >= 0 && row.to_u64() < known.len() { known[row.to_u64()] = UNREADABLE }
+        set_working.bind_text(1, "")
+        set_working.run()?
+        set_working.reset()
+    }
+
+    // What to read, newest first. The folders of a mailbox are looked up once.
+    let dirs: Vec<Vec<str>> = []
+    let listed: Vec<bool> = Vec.filled<bool>(s.mailboxes.len(), false)
+    for _ in 0..s.mailboxes.len() { dirs.push([]) }
+    let jobs: Vec<Job> = []
+    let missing: Vec<i64> = []
+    for i in 0..s.len() {
+        let row = s.rowid[i]
+        let state = known[row.to_u64()]
+        if state == INDEXED_FULL || state == UNREADABLE { continue }
+        let b = s.mailbox[i].to_u64()
+        if !listed[b] {
+            let m = s.mailboxes[b]
+            dirs[b] = data_dirs(cfg.mail_root, s.accounts[m.account].id, m.path)
+            listed[b] = true
+        }
+        match locate(dirs[b], row) {
+            .Some(at) => {
+                // A partial file that is still partial was read already.
+                if state == INDEXED_PARTIAL && at.partial { continue }
+                if limit > 0 && jobs.len() >= limit { report.left += 1; continue }
+                let size = try { std.sys.Fs.stat(at.path)?.len } catch { std.sys.IoError { .. } => 0 }
+                jobs.push(Job { pos: i, rowid: row, path: at.path, partial: at.partial, had_row: state != 0, size })
+            },
+            .None => {
+                if state == 0 { missing.push(row) }
+                report.no_file += 1
+            },
+        }
+    }
+
+    db.exec("BEGIN")?
+    for row in missing {
+        put_body.bind_int(1, row)
+        put_body.bind_int(2, NO_FILE.to_i64())
+        put_body.bind_int(3, 0)
+        put_body.bind_text(4, "none")
+        put_body.bind_int(5, 0)
+        put_body.run()?
+        put_body.reset()
+    }
+    for row in gone {
+        drop_text.bind_int(1, row)
+        drop_text.run()?
+        drop_text.reset()
+        drop_fts.bind_int(1, row)
+        drop_fts.run()?
+        drop_fts.reset()
+        drop_body.bind_int(1, row)
+        drop_body.run()?
+        drop_body.reset()
+        report.removed += 1
+    }
+    db.exec("COMMIT")?
+
+    // A batch is read into memory at once: at most 256 messages and about 64 MB of files.
+    let batch: u64 = if alone { 1 } else { 256 }
+    let at: u64 = 0
+    while at < jobs.len() {
+        let end = at + 1
+        let held = std.num.min(jobs[at].size, READ_CAP)
+        while end < jobs.len() && end - at < batch && held + std.num.min(jobs[end].size, READ_CAP) <= 67108864 {
+            held += std.num.min(jobs[end].size, READ_CAP)
+            end += 1
+        }
+        let names = std.bytes.Bytes.new()
+        for j in at..end {
+            if j > at { names.push_byte(',') }
+            names.push_i64(jobs[j].rowid)
+        }
+        set_working.bind_text(1, names.view_of())
+        set_working.run()?
+        set_working.reset()
+
+        let done = std.tasks.par_map(jobs.view_of()[at..end], { job => extract(job) })
+        db.exec("BEGIN")?
+        let done_count = done.len()
+        for e in done {
+            if e.had_row {
+                drop_fts.bind_int(1, e.rowid)
+                drop_fts.run()?
+                drop_fts.reset()
+            }
+            put_body.bind_int(1, e.rowid)
+            put_body.bind_int(2, e.state.to_i64())
+            put_body.bind_int(3, e.fsize.to_i64())
+            put_body.bind_text(4, e.source)
+            put_body.bind_int(5, e.files.to_i64())
+            put_body.run()?
+            put_body.reset()
+            put_text.bind_int(1, e.rowid)
+            put_text.bind_text(2, e.text)
+            put_text.bind_text(3, e.names)
+            put_text.run()?
+            put_text.reset()
+            put_fts.bind_int(1, e.rowid)
+            put_fts.bind_text(2, if s.subject[e.pos] == NONE { "" } else { s.subject_fold[s.subject[e.pos].to_u64()] })
+            put_fts.bind_text(3, people_of(s, e.pos))
+            put_fts.bind_text(4, e.folded)
+            put_fts.bind_text(5, fold(e.names))
+            put_fts.run()?
+            put_fts.reset()
+            report.indexed += 1
+            report.bytes += e.fsize
+        }
+        set_working.bind_text(1, "")
+        set_working.run()?
+        set_working.reset()
+        db.exec("COMMIT")?
+        at = end
+        if !quiet && (at / 4096 != (at - done_count) / 4096 || at == jobs.len()) {
+            std.sys.Stdio.eprintln("applemaild index: ${at} of ${jobs.len()} read")
+        }
+    }
+    put_body.finalize()
+    put_text.finalize()
+    drop_text.finalize()
+    put_fts.finalize()
+    drop_fts.finalize()
+    drop_body.finalize()
+    set_working.finalize()
+    report.ns = std.perf.now_ns() - t0
+    report
+}

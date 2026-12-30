@@ -1,0 +1,354 @@
+namespace applemaild
+
+pub struct Config {
+    index: str
+    mail_root: str
+    accounts_db: str
+    /// Where applemaild keeps its own store.
+    data_dir: str
+    port: u16
+    /// Start the indexer when mail changes.
+    auto_index: bool
+    /// May ask Mail.app to check for mail and to download attachments.
+    control_mail: bool
+    /// Seconds between the checks for new mail that Mail is asked for, and while the screen is
+    /// locked; 0 is never.
+    check_every_s: u64
+    check_locked_s: u64
+    /// Start Mail without a window when it is not running.
+    keep_mail: bool
+    /// This program's own path, to start the indexer with.
+    program: str
+}
+
+/// One thing that happened to a message between two revisions.
+pub struct Change {
+    revision: u64
+    what: str
+    key: u64
+}
+
+/// A new message whose text Mail had not (all) written yet when it appeared in the index.
+pub struct Awaited {
+    key: u64
+    /// 0 no file, 1 a partial one.
+    had: u8
+    since_ns: u64
+}
+
+/// Following Mail's index: what it looked like, and the last time it was loaded.
+pub struct Sync {
+    /// Size and time of the index files when they were last looked at.
+    stamp: u64
+    /// When the files were first seen changed and not yet reloaded; 0 when clean, 1 to load now.
+    dirty_ns: u64
+    /// What `index_print` said of the index before it was last loaded, when it was last asked,
+    /// and how often.
+    print: u64
+    print_ns: u64
+    looks: u64
+    /// Tells whether `index_print` has to be asked at all.
+    wal: WalSeen
+    reloads: u64
+    /// When the picture was last loaded and how long that took, to keep loads apart.
+    loaded_ns: u64
+    load_cost_ns: u64
+    /// The same moment in Unix seconds, for `/v1/health`.
+    loaded_s: i64
+    /// Why loading keeps failing, else "".
+    error: str
+}
+
+/// When Mail was last asked for something unprompted.
+pub struct MailAsked {
+    /// To check for new mail; and the last check made whether or not the screen was locked.
+    checked_ns: u64
+    checked_locked_ns: u64
+    /// Whether it runs.
+    looked_ns: u64
+}
+
+/// New messages to look after until their file is there, and when that was last done.
+pub struct Waiting {
+    list: Vec<Awaited>
+    looked_ns: u64
+}
+
+/// applemaild's own store, as the server sees it.
+pub struct StoreSeen {
+    /// Open for reading; `raw` is 0 until the indexer has made it.
+    db: sqlite3.Db
+    /// The store as it was when the attachment counts were last taken from it, and when.
+    stamp: u64
+    read_ns: u64
+    /// How many messages it holds text for, as of then.
+    indexed: u64
+}
+
+/// The ranked search, as the server sees it.
+pub struct FindSeen {
+    index: FindIndex
+    builds: u64
+    /// The store and revision it was last asked for, and when.
+    stamp: u64
+    asked_ns: u64
+    /// Why building keeps failing, else "".
+    error: str
+}
+
+/// What the server holds while it runs.
+pub struct State {
+    cfg: Config
+    /// What a request must bring: `server/door.blood`.
+    token: str
+    /// The picture of Mail's index, its number, and what changed before it.
+    snap: Snapshot
+    revision: u64
+    changes: Vec<Change>
+    /// The last revision the listeners of `/v1/events` were told.
+    told: u64
+    requests: u64
+    sync: Sync
+    asked: MailAsked
+    awaited: Waiting
+    store: StoreSeen
+    find: FindSeen
+    /// The accounts whose new mail Google tells of (`server/google.blood`).
+    google: Vec<GoogleSeen>
+}
+
+/// The state at the start. `stamp` is the index's from before `snap` was loaded or right after.
+pub fn State.new(move cfg: Config, move token: str, move snap: Snapshot, revision: u64, stamp: u64, now_ns: u64, now_s: i64) -> State {
+    State {
+        cfg, token, snap, revision, changes: [], told: revision, requests: 0,
+        sync: Sync { stamp, dirty_ns: 0, print: 0, print_ns: 0, looks: 0, wal: WalSeen.new(), reloads: 0, loaded_ns: 0, load_cost_ns: 0, loaded_s: now_s, error: "" },
+        asked: MailAsked { checked_ns: now_ns, checked_locked_ns: now_ns, looked_ns: 0 },
+        awaited: Waiting { list: [], looked_ns: 0 },
+        store: StoreSeen { db: sqlite3.Db { raw: 0 }, stamp: 0, read_ns: 0, indexed: 0 },
+        find: FindSeen { index: no_index(), builds: 0, stamp: 0, asked_ns: 0, error: "" },
+        google: [],
+    }
+}
+
+/// The store open for reading, or `raw` 0 while the indexer has not made it.
+pub fn store_to_read(data_dir: str) -> sqlite3.Db needs { sqlite3.Lib } {
+    sqlite3.Db.open_read(store_path(data_dir)) ?? sqlite3.Db { raw: 0 }
+}
+
+/// Opens the store if it was not there before. False when it still is not.
+pub fn State.has_store(mut st: State) -> bool needs { sqlite3.Lib } {
+    if st.store.db.raw == 0 { st.store.db = store_to_read(st.cfg.data_dir) }
+    st.store.db.raw != 0
+}
+
+/// A number that changes whenever Mail writes to its index.
+pub fn index_stamp(index: str) -> u64 needs { std.sys.Fs } {
+    let h: u64 = 0
+    for suffix in ["", "-wal"] {
+        let st = try { std.sys.Fs.stat("${index}${suffix}")? } catch { std.sys.IoError { .. } => continue }
+        let b = std.bytes.Bytes.new()
+        b.push_u64(st.len)
+        b.push_byte(0)
+        b.push_i64(st.modified.ns)
+        h = hash(h, b.view_of())
+    }
+    h
+}
+
+/// What differs between two pictures of the index, as changes numbered `revision`.
+pub fn diff(old: Snapshot, new: Snapshot, revision: u64, mut out: Vec<Change>) {
+    for i in 0..new.len() {
+        let was = old.by_key.get_view(new.key[i])
+        if was is .Some(at) {
+            if !new.same_as(i, old, at.to_u64()) { out.push(Change { revision, what: "changed", key: new.key[i] }) }
+        } else {
+            out.push(Change { revision, what: "added", key: new.key[i] })
+        }
+    }
+    for j in 0..old.len() {
+        if !new.by_key.contains(old.key[j]) {
+            out.push(Change { revision, what: "removed", key: old.key[j] })
+        }
+    }
+}
+
+/// Looks at Mail's index files and loads them again once they have stopped changing for a
+/// moment, or have been changing for two seconds. Returns true when a new picture is in place.
+pub fn State.refresh(mut st: State, now_ns: u64) -> bool needs { std.sys.Fs, sqlite3.Lib, std.sys.Clock } {
+    let stamp = index_stamp(st.cfg.index)
+    if stamp != st.sync.stamp {
+        st.sync.stamp = stamp
+        // The log can be as it was while the index itself is gone: that is not quiet.
+        let quiet = st.sync.wal.only_quiet(st.cfg.index) && (std.sys.Fs.exists(st.cfg.index) ?? false)
+        if st.sync.dirty_ns == 0 {
+            if quiet { return false }
+            st.sync.dirty_ns = now_ns
+        }
+        if now_ns - st.sync.dirty_ns < 2000000000 { return false }
+    } else if st.sync.dirty_ns == 0 {
+        return false
+    }
+    let forced = st.sync.dirty_ns == 1
+    if !forced && now_ns - st.sync.print_ns < 250000000 { return false }
+    let print = index_print(st.cfg.index)
+    st.sync.print_ns = now_ns
+    st.sync.looks += 1
+    st.sync.wal.quiet = quiet_pages(st.cfg.index)
+    if !forced && print != 0 && print == st.sync.print {
+        st.sync.dirty_ns = 0
+        st.sync.error = ""
+        return false
+    }
+    // While Mail syncs it writes all the time. Loading takes the server's one thread, so loads
+    // stay ten times their own cost apart: at most a tenth of the time goes to loading.
+    let gap = std.num.max(250000000, st.sync.load_cost_ns * 10)
+    if !forced && st.sync.loaded_ns != 0 && now_ns - st.sync.loaded_ns < gap { return false }
+    let fresh = try { Snapshot.load(st.cfg.index, st.cfg.accounts_db)? } catch {
+        sqlite3.Error { code, message } => { st.sync.error = "${message} (${code})"; return false }
+    }
+    st.sync.error = ""
+    st.sync.loaded_s = std.time.wall_ns() / 1000000000
+    st.sync.print = print
+    st.sync.loaded_ns = std.perf.now_ns()
+    st.sync.load_cost_ns = st.sync.loaded_ns - now_ns
+    st.sync.dirty_ns = 0
+    st.sync.reloads += 1
+    std.mem.swap(mut fresh, mut st.snap)
+    st.apply_counts()
+    let found: Vec<Change> = []
+    diff(fresh, st.snap, st.revision + 1, mut found)
+    for c in found {
+        if c.what == "added" && st.awaited.list.len() < AWAITED_MOST { st.await_file(c.key, now_ns) }
+    }
+    st.record(move found)
+}
+
+/// How many new messages are looked after at once, and for how long.
+const AWAITED_MOST: u64 = 200
+const AWAITED_NS: u64 = 600000000000
+
+/// Puts what happened under a new revision. False when nothing did.
+pub fn State.record(mut st: State, move found: Vec<Change>) -> bool {
+    if found.len() == 0 { return false }
+    st.revision += 1
+    for c in move found { st.changes.push(Change { revision: st.revision, what: c.what, key: c.key }) }
+    // Keep about the last 10,000 changes, and only whole revisions: a client is told all of a
+    // revision or to start over.
+    if st.changes.len() > 20000 {
+        let from = st.changes.len() - 10000
+        while from < st.changes.len() && st.changes[from].revision == st.changes[from - 1].revision { from += 1 }
+        st.changes = st.changes.slice(from, st.changes.len())
+    }
+    true
+}
+
+/// 0 when Mail has no file for the message, 1 a partial one, 2 all of it.
+fn file_state(st: State, i: u64) -> u8 needs { std.sys.Fs } {
+    let b = st.snap.mailboxes[st.snap.mailbox[i].to_u64()]
+    let dirs = data_dirs(st.cfg.mail_root, st.snap.accounts[b.account].id, b.path)
+    if locate(dirs, st.snap.rowid[i]) is .Some(at) { return if at.partial { 1 } else { 2 } }
+    0
+}
+
+/// `now_ns` is the tick's own time, as in `follow_files`: a clock read during the tick is later,
+/// and the difference would be below zero.
+fn State.await_file(mut st: State, key: u64, now_ns: u64) needs { std.sys.Fs } {
+    let .Some(at) = st.snap.by_key.get_cloned(key) else { return }
+    let had = file_state(st, at.to_u64())
+    if had < 2 { st.awaited.list.push(Awaited { key, had, since_ns: now_ns }) }
+}
+
+/// Mail lists a new message before it has written its text. Looks once a second whether the
+/// file of a new message has come, or a partial one became whole, and records it as a change.
+pub fn State.follow_files(mut st: State, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if st.awaited.list.len() == 0 || now_ns - st.awaited.looked_ns < 1000000000 { return false }
+    st.awaited.looked_ns = now_ns
+    let found: Vec<Change> = []
+    let left: Vec<Awaited> = []
+    let waiting: Vec<Awaited> = []
+    std.mem.swap(mut waiting, mut st.awaited.list)
+    for a in move waiting {
+        let .Some(at) = st.snap.by_key.get_cloned(a.key) else { continue }
+        let has = file_state(st, at.to_u64())
+        if has > a.had { found.push(Change { revision: 0, what: "changed", key: a.key }) }
+        if has < 2 && now_ns - a.since_ns < AWAITED_NS { left.push(Awaited { key: a.key, had: has, since_ns: a.since_ns }) }
+    }
+    st.awaited.list = left
+    st.record(move found)
+}
+
+/// What the server asks of Mail by itself, when it may: to check for new mail every so often,
+/// and with `--keep-mail-running` to start without a window when it is not running.
+pub fn State.keep_fresh(mut st: State, now_ns: u64) needs { std.sys.Process } {
+    if !st.cfg.control_mail { return }
+    if st.cfg.keep_mail && now_ns - st.asked.looked_ns > 30000000000 {
+        st.asked.looked_ns = now_ns
+        if !mail_is_running() { let _ = start_mail_hidden() }
+    }
+    if st.cfg.check_every_s > 0 && now_ns - st.asked.checked_ns >= st.cfg.check_every_s * 1000000000 {
+        st.asked.checked_ns = now_ns
+        let even_locked = now_ns - st.asked.checked_locked_ns >= st.cfg.check_locked_s * 1000000000
+        if even_locked { st.asked.checked_locked_ns = now_ns }
+        let _ = check_for_new_mail(even_locked)
+    }
+}
+
+/// Mail's own table of attachments misses the files that are inside a whole message. The
+/// indexer reads every message and counts them, and its counts replace Mail's here. Messages
+/// that are not indexed yet keep Mail's count.
+pub fn State.apply_counts(mut st: State) needs { sqlite3.Lib } {
+    if !st.has_store() { return }
+    let store = st.store.db
+    let _ = try {
+        let q = store.prepare("SELECT rowid, files FROM body WHERE state IN (1, 2)")?
+        st.store.indexed = 0
+        while q.next()? {
+            st.store.indexed += 1
+            let row = q.int(0)
+            if row < 0 || row.to_u64() >= st.snap.by_rowid.len() { continue }
+            let at = st.snap.by_rowid[row.to_u64()]
+            if at != NONE { st.snap.files[at.to_u64()] = std.num.clamp(q.int(1), 0, 65535).to_u16() }
+        }
+        q.finalize()
+        true
+    } catch { sqlite3.Error { .. } => false }
+}
+
+/// Takes the counts again when the indexer has written, at most every two seconds.
+pub fn State.follow_store(mut st: State, now_ns: u64) needs { sqlite3.Lib, std.sys.Fs } {
+    if now_ns - st.store.read_ns < 2000000000 { return }
+    let stamp = index_stamp(store_path(st.cfg.data_dir))
+    if stamp == st.store.stamp { return }
+    st.store.stamp = stamp
+    st.store.read_ns = now_ns
+    let before = st.snap.files.clone()
+    st.apply_counts()
+    // A list shows how many attachments a message has, so a corrected count is a change.
+    let found: Vec<Change> = []
+    for i in 0..before.len() {
+        if before[i] != st.snap.files[i] { found.push(Change { revision: 0, what: "changed", key: st.snap.key[i] }) }
+    }
+    let _ = st.record(move found)
+}
+
+/// Asks for a new search index when mail or its text has changed, at most a fifth of the
+/// time (a build uses every core for under a second on 63,000 messages),
+/// and takes the one that is ready. True when a new one is in place.
+pub fn State.follow_find(mut st: State, mut b: Bench, now_ns: u64) -> bool {
+    let fresh: Option<FindIndex> = .None
+    std.mem.swap(mut fresh, mut b.ready)
+    if b.error.len() > 0 {
+        // Try again, no sooner than after any other build.
+        std.mem.swap(mut st.find.error, mut b.error)
+        b.error = ""
+        st.find.stamp = 0
+    }
+    let stamp = st.store.stamp ^ (st.revision << 1)
+    if stamp != st.find.stamp && (st.find.asked_ns == 0 || now_ns - st.find.asked_ns > std.num.max(1000000000, b.cost_ns * 5)) {
+        st.find.stamp = stamp
+        st.find.asked_ns = now_ns
+        b.wanted = true
+    }
+    if fresh is .Some(x) { st.find.index = x; st.find.builds += 1; st.find.error = ""; return true }
+    false
+}

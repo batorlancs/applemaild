@@ -1,0 +1,133 @@
+namespace applemaild
+
+// The ranked search as the server uses it: a worker builds the index beside the server, and
+// `GET /v1/search` answers from it.
+
+/// How the server and the worker that builds the index talk to each other.
+pub struct Bench {
+    /// Set by the server: the mail has changed, build again.
+    wanted: bool
+    /// Set by the server when it ends.
+    stop: bool
+    /// Set by the worker: a new index, for the server to take.
+    ready: Option<FindIndex>
+    /// Set by the worker: why the last build failed, for the server to take; else "".
+    error: str
+    /// How long the last build took.
+    cost_ns: u64
+}
+
+pub fn no_index() -> FindIndex {
+    FindBuilder.done(FindBuilder.new())
+}
+
+/// Builds the index over every message Mail lists, with the text the store has for it.
+pub fn build_find(cfg: Config) -> FindIndex needs { sqlite3.Lib, std.sys.Fs, std.tasks.Tasks } fails { sqlite3.Error } {
+    let s = Snapshot.load(cfg.index, cfg.accounts_db)?
+    let b = FindBuilder.new()
+    let docs: Vec<Doc> = []
+    let store = store_to_read(cfg.data_dir)
+    defer if store.raw != 0 { store.close() }
+    let has_text: Vec<bool> = Vec.filled<bool>(s.len(), false)
+    if store.raw != 0 {
+        let q = store.prepare("SELECT rowid, text, names FROM texts ORDER BY rowid")?
+        while q.next()? {
+            let row = q.int(0)
+            if row < 0 || row.to_u64() >= s.by_rowid.len() { continue }
+            let at = s.by_rowid[row.to_u64()]
+            if at == NONE { continue }
+            let i = at.to_u64()
+            has_text[i] = true
+            docs.push(Doc { row, day: 0, subject: s.subject_of(i), people: people_text(s, i), files: q.text(2), text: q.text(1) })
+            if docs.len() == 8192 { b.add(move docs); docs = [] }
+        }
+        q.finalize()
+    }
+    // What has no text yet is still found by its subject and its people.
+    for i in 0..s.len() {
+        if !has_text[i] { docs.push(Doc { row: s.rowid[i], day: 0, subject: s.subject_of(i), people: people_text(s, i), files: "", text: "" }) }
+    }
+    if docs.len() > 0 { b.add(move docs) }
+    FindBuilder.done(move b)
+}
+
+fn people_text(s: Snapshot, i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if s.sender[i] != NONE {
+        out.push_str(s.addr_name[s.sender[i].to_u64()])
+        out.push_byte(' ')
+        out.push_str(s.addr_mail[s.sender[i].to_u64()])
+    }
+    for r in s.recip_from[i].to_u64()..s.recip_from[i + 1].to_u64() {
+        if s.recip_addr[r] == NONE { continue }
+        out.push_byte('\n')
+        out.push_str(s.addr_name[s.recip_addr[r].to_u64()])
+        out.push_byte(' ')
+        out.push_str(s.addr_mail[s.recip_addr[r].to_u64()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The worker: waits until an index is wanted, builds it and hands it over.
+pub fn build_when_wanted(cfg: Config, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { sqlite3.Lib, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    while true {
+        let (go, stop) = std.sync.Shared.with_mutex(bench, { mut b => let w = b.wanted; b.wanted = false; (w, b.stop) })
+        if stop { return }
+        if !go { std.tasks.sleep(std.time.millis(100)) ?? (); continue }
+        let t = std.perf.now_ns()
+        let error = ""
+        let built: Option<FindIndex> = try { Option.Some(build_find(cfg)?) } catch {
+            sqlite3.Error { code, message } => { error = "${message} (${code})"; .None }
+        }
+        std.sync.Shared.with_mutex(bench, { mut b =>
+            if built is .Some(x) { b.ready = .Some(x) }
+            b.error = error
+            b.cost_ns = std.perf.now_ns() - t
+        })
+    }
+}
+
+/// `GET /v1/search`, best match first: words are also found in other forms, as parts of longer
+/// words and with typing mistakes, and `a b | c d` asks in two ways at once.
+pub fn search_best(mut o: std.bytes.Bytes, x: FindIndex, store: sqlite3.Db, s: Snapshot, q: [u8], revision: u64) -> u16 needs { sqlite3.Lib } {
+    let f = match Filter.parse(s, q, false) {
+        .Ok(f) => f,
+        .Err(what) => return problem(mut o, 404, "not_found", "no such ${what}"),
+    }
+    let asks = ways_of_asking(query_value(q, "q") ?? "")
+    let limit = list_limit(q)
+    let skip = std.num.parse_u64(query_value(q, "before") ?? "0") ?? 0
+    let (found, meant) = x.search(asks, all_ways(), std.num.min(skip, 1000) + limit + 1, { row =>
+        row >= 0 && row.to_u64() < s.by_rowid.len() && s.by_rowid[row.to_u64()] != NONE && f.matches(s, s.by_rowid[row.to_u64()].to_u64())
+    })
+    o.push_byte('{')
+    j_num(mut o, "revision", revision)
+    j_str(mut o, "order", "best")
+    open(mut o, "messages", '[')
+    let texts = texts_of(store)
+    let brief = is_on(q, "brief")
+    let k = skip
+    while k < found.len() && k < skip + limit {
+        let row = x.rows[found[k].doc.to_u64()]
+        let i = s.by_rowid[row.to_u64()].to_u64()
+        o.push_byte('{')
+        put_fields(mut o, s, i, brief)
+        let why = x.why(found[k].doc, meant)
+        open(mut o, "matched", '[')
+        for w in why { std.json.push_str(mut o, w); o.push_byte(',') }
+        close(mut o, ']')
+        put_snippet(mut o, texts, row, why)
+        close(mut o, '}')
+        k += 1
+    }
+    if texts.raw != 0 { texts.finalize() }
+    close(mut o, ']')
+    if found.len() > skip + limit {
+        key(mut o, "next")
+        o.push_byte('"')
+        o.push_u64(skip + limit)
+        o.push_str("\",")
+    }
+    close(mut o, '}')
+    200
+}

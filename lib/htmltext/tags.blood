@@ -1,0 +1,135 @@
+namespace htmltext
+
+/// What an element does to the text. Everything not listed is `Other` and changes nothing.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Other,
+    Inline,
+    Block,
+    Para,
+    P,
+    Br,
+    Li,
+    List,
+    Row,
+    Cell,
+    Link,
+    Img,
+    Quote,
+    Pre,
+    Script,
+    Style,
+    Title,
+    Head,
+    Body,
+}
+
+/// The kind of the element whose name is `src[from..to]`, in any letter case.
+/// A name of up to 8 bytes is packed into one integer, first byte lowest, so the lookup is
+/// one `match`. The integers are generated: keep the name in the comment beside each.
+priv fn kind_of(src: [u8], from: u64, to: u64) -> Kind {
+    let len = to - from
+    if len > 8 {
+        if len == 10 && std.bytes.eq_ignore_ascii_case(src, from, to, "blockquote") {
+            return .Quote
+        }
+        if len == 10 && std.bytes.eq_ignore_ascii_case(src, from, to, "figcaption") {
+            return .Block
+        }
+        return .Other
+    }
+    let key: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        key = key | (lower(src[from + i]).to_u64() << (8 * i))
+        i += 1
+    }
+    match key {
+        0x73736572646461 => .Block, // address
+        0x656c6369747261 => .Block, // article
+        0x6564697361 => .Block, // aside
+        0x7265746e6563 => .Block, // center
+        0x6464 => .Block, // dd
+        0x736c6961746564 => .Block, // details
+        0x676f6c616964 => .Block, // dialog
+        0x766964 => .Block, // div
+        0x6c64 => .Block, // dl
+        0x7464 => .Block, // dt
+        0x746573646c656966 => .Block, // fieldset
+        0x657275676966 => .Block, // figure
+        0x7265746f6f66 => .Block, // footer
+        0x6d726f66 => .Block, // form
+        0x726564616568 => .Block, // header
+        0x70756f726768 => .Block, // hgroup
+        0x6e69616d => .Block, // main
+        0x756e656d => .Block, // menu
+        0x76616e => .Block, // nav
+        0x6e6f6974636573 => .Block, // section
+        0x7972616d6d7573 => .Block, // summary
+        0x656c626174 => .Block, // table
+        0x6e6f6974706163 => .Block, // caption
+        0x6461656874 => .Block, // thead
+        0x79646f6274 => .Block, // tbody
+        0x746f6f6674 => .Block, // tfoot
+        0x6e6f6974706f => .Block, // option
+        0x70756f726774706f => .Block, // optgroup
+        0x646e6567656c => .Block, // legend
+        0x3168 => .Para, // h1
+        0x3268 => .Para, // h2
+        0x3368 => .Para, // h3
+        0x3468 => .Para, // h4
+        0x3568 => .Para, // h5
+        0x3668 => .Para, // h6
+        0x7268 => .Para, // hr
+        0x70 => .P, // p
+        0x7262 => .Br, // br
+        0x696c => .Li, // li
+        0x6c75 => .List, // ul
+        0x6c6f => .List, // ol
+        0x7274 => .Row, // tr
+        0x6474 => .Cell, // td
+        0x6874 => .Cell, // th
+        0x61 => .Link, // a
+        0x676d69 => .Img, // img
+        0x657270 => .Pre, // pre
+        0x6e617073 => .Inline, // span
+        0x746e6f66 => .Inline, // font
+        0x62 => .Inline, // b
+        0x69 => .Inline, // i
+        0x75 => .Inline, // u
+        0x6d65 => .Inline, // em
+        0x676e6f727473 => .Inline, // strong
+        0x6c6c616d73 => .Inline, // small
+        0x676962 => .Inline, // big
+        0x73 => .Inline, // s
+        0x656b69727473 => .Inline, // strike
+        0x627573 => .Inline, // sub
+        0x707573 => .Inline, // sup
+        0x65646f63 => .Inline, // code
+        0x6c6562616c => .Inline, // label
+        0x6e6f74747562 => .Inline, // button
+        0x72626261 => .Inline, // abbr
+        0x65746963 => .Inline, // cite
+        0x7474 => .Inline, // tt
+        0x747069726373 => .Script, // script
+        0x656c797473 => .Style, // style
+        0x656c746974 => .Title, // title
+        0x64616568 => .Head, // head
+        0x79646f62 => .Body, // body
+        _ => .Other,
+    }
+}
+
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// The white space of HTML: space, tab, line feed, form feed, carriage return.
+priv fn is_ws(b: u8) -> bool {
+    // One bit per byte value up to the space: 0x09, 0x0A, 0x0C, 0x0D and 0x20 are set.
+    b <= ' ' && ((0x100003600u64 >> b.to_u64()) & 1) == 1
+}

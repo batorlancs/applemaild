@@ -1,0 +1,146 @@
+namespace mime
+
+// Charsets: bytes in a named charset to UTF-8. UTF-8, US-ASCII, UTF-16 and the single-byte
+// charsets of charset_tables.blood are known. Text in any other charset, or in none, is taken
+// as UTF-8 when it is valid UTF-8 and as windows-1252 when it is not, so nothing is lost
+// that could be read.
+
+priv const CHARSET_OTHER: u8 = 0
+priv const CHARSET_UTF8: u8 = 1
+priv const CHARSET_ASCII: u8 = 2
+priv const CHARSET_TABLE: u8 = 3
+priv const CHARSET_UTF16_BE: u8 = 4
+priv const CHARSET_UTF16_LE: u8 = 5
+
+/// What kind of charset `name` is, and which table it uses when it is a single-byte one.
+/// The name is matched without regard to case and to '-', '_', ':', '.', spaces and quotes.
+priv fn charset_kind(name: [u8]) -> (u8, u64) {
+    let squeezed = std.bytes.Bytes.with_capacity(name.len())
+    let i: u64 = 0
+    while i < name.len() {
+        let c = std.text.ascii_lower(name[i])
+        if c != '-' && c != '_' && c != ':' && c != '.' && c != ' ' && c != '"' && c != '\'' { squeezed.push_byte(c) }
+        i += 1
+    }
+    let s = squeezed.view_of()
+    if std.bytes.eq(s, "utf8") || std.bytes.eq(s, "unicode11utf8") { return (CHARSET_UTF8, 0) }
+    if std.bytes.eq(s, "usascii") || std.bytes.eq(s, "ascii") || std.bytes.eq(s, "ansix341968") || std.bytes.eq(s, "iso646us") || std.bytes.eq(s, "us") {
+        return (CHARSET_ASCII, 0)
+    }
+    if single_byte_table(s) is .Some(t) { return (CHARSET_TABLE, t) }
+    if std.bytes.eq(s, "utf16") || std.bytes.eq(s, "utf16be") || std.bytes.eq(s, "ucs2") { return (CHARSET_UTF16_BE, 0) }
+    if std.bytes.eq(s, "utf16le") { return (CHARSET_UTF16_LE, 0) }
+    (CHARSET_OTHER, 0)
+}
+
+/// Whether `charset` is one that `decode_text` decodes by its own rules. "" is not.
+pub fn charset_known(charset: str) -> bool {
+    let (kind, _) = charset_kind(charset)
+    kind != CHARSET_OTHER
+}
+
+/// Whether every byte of `bytes` means something in `charset`. For a charset that is not
+/// known, and for none, the question is whether the bytes are valid UTF-8.
+pub fn text_fits(bytes: [u8], charset: str) -> bool {
+    let (kind, table) = charset_kind(charset)
+    if kind == CHARSET_ASCII { return std.bytes.is_ascii(bytes) }
+    if kind == CHARSET_TABLE {
+        let i: u64 = 0
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c >= 0x80 && SINGLE_BYTE[table * 128 + (c - 0x80).to_u64()] == 0xFFFD { return false }
+            i += 1
+        }
+        return true
+    }
+    if kind == CHARSET_UTF16_BE || kind == CHARSET_UTF16_LE { return bytes.len() % 2 == 0 }
+    std.bytes.is_valid_utf8(bytes)
+}
+
+/// Appends `bytes[from..to]`, read with single-byte table `table`, as UTF-8.
+priv fn push_single_byte(bytes: [u8], from: u64, to: u64, table: u64, mut out: std.bytes.Bytes) {
+    let base = table * 128
+    let i = from
+    while i < to {
+        let run = i
+        while i < to && bytes[i] < 0x80 { i += 1 }
+        if i > run { out.push_bytes(bytes[run..i]) }
+        if i >= to { break }
+        out.push_scalar(SINGLE_BYTE[base + (bytes[i] - 0x80).to_u64()].to_u32())
+        i += 1
+    }
+}
+
+priv fn push_utf16(bytes: [u8], little: bool, mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    let le = little
+    let i: u64 = 0
+    // A byte order mark says which way round, whatever the name said.
+    if n >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        le = true
+        i = 2
+    } else if n >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        le = false
+        i = 2
+    }
+    while i + 1 < n {
+        let unit = utf16_unit(bytes, i, le)
+        i += 2
+        if unit >= 0xD800 && unit < 0xDC00 && i + 1 < n {
+            let low = utf16_unit(bytes, i, le)
+            if low >= 0xDC00 && low < 0xE000 {
+                i += 2
+                out.push_scalar(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+                continue
+            }
+        }
+        // A surrogate on its own is not a character: push_scalar writes U+FFFD for it.
+        out.push_scalar(unit)
+    }
+    if i < n {
+        let _ = out.push_scalar(0xFFFD)
+    }
+}
+
+priv fn utf16_unit(bytes: [u8], at: u64, little: bool) -> u32 {
+    let a = bytes[at].to_u32()
+    let b = bytes[at + 1].to_u32()
+    if little { (b << 8) | a } else { (a << 8) | b }
+}
+
+priv fn has_utf8_mark(bytes: [u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+}
+
+/// `bytes` in `charset` as UTF-8 text. Never fails: a byte that means nothing in the charset
+/// becomes U+FFFD, and a charset that is not known is read as UTF-8 when the bytes are valid
+/// UTF-8 and as windows-1252 when they are not.
+pub fn decode_text(bytes: [u8], charset: str) -> str {
+    let (kind, table) = charset_kind(charset)
+    let from: u64 = if has_utf8_mark(bytes) && kind != CHARSET_UTF16_BE && kind != CHARSET_UTF16_LE { 3 } else { 0 }
+    let n = bytes.len()
+    if kind == CHARSET_UTF8 { return std.text.from_utf8_lossy(bytes[from..n]) }
+    if kind == CHARSET_UTF16_BE || kind == CHARSET_UTF16_LE {
+        let out = std.bytes.Bytes.with_capacity(n)
+        push_utf16(bytes, kind == CHARSET_UTF16_LE, mut out)
+        return out.into_str_lossy()
+    }
+    if kind == CHARSET_TABLE {
+        if std.bytes.is_ascii(bytes) { return std.text.from_utf8_lossy(bytes) }
+        let out = std.bytes.Bytes.with_capacity(n + n / 2)
+        push_single_byte(bytes, 0, n, table, mut out)
+        return out.into_str_lossy()
+    }
+    if std.bytes.is_valid_utf8_range(bytes, from, n) { return std.text.from_utf8_lossy(bytes[from..n]) }
+    let out = std.bytes.Bytes.with_capacity(n + n / 2)
+    push_single_byte(bytes, 0, n, 0, mut out)
+    out.into_str_lossy()
+}
+
+/// `decode_text` for bytes that are owned: text that is already UTF-8 is not copied.
+priv fn decode_owned(move bytes: Vec<u8>, charset: str) -> str {
+    let (kind, _) = charset_kind(charset)
+    let plain = kind == CHARSET_UTF8 || kind == CHARSET_ASCII || kind == CHARSET_OTHER
+    if plain && !has_utf8_mark(bytes) && std.bytes.is_valid_utf8(bytes) { return bytes.into_str_lossy() }
+    decode_text(bytes, charset)
+}

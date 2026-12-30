@@ -1,0 +1,286 @@
+namespace mime
+
+fn name_of(headers: str) -> str {
+    let text = headers.clone()
+    text.push("\r\n\r\nbody")
+    let m = parse(text)
+    m.parts[0].name.clone()
+}
+
+test "file name: plain, quoted, token" {
+    assert name_of("Content-Disposition: attachment; filename=report.pdf") == "report.pdf"
+    assert name_of("Content-Disposition: attachment; filename=\"annual report 2024.pdf\"") == "annual report 2024.pdf"
+    assert name_of("Content-Disposition: attachment; filename=\"a \\\"quoted\\\" name.txt\"") == "a \"quoted\" name.txt"
+    assert name_of("Content-Disposition: attachment; filename=\"semi;colon.txt\"; size=12") == "semi;colon.txt"
+    assert name_of("Content-Disposition: attachment; FileName = spaced.txt ; size=1") == "spaced.txt"
+    assert name_of("Content-Disposition: attachment; filename=two words.txt") == "two words.txt"
+    assert name_of("Content-Disposition: attachment; filename=\"C:\\docs\\file.txt\"") == "C:\\docs\\file.txt"
+    assert name_of("Content-Disposition: attachment") == ""
+    assert name_of("Content-Disposition: attachment; filename=\"\"") == ""
+}
+
+test "file name: from Content-Type when the disposition has none, and the disposition wins" {
+    assert name_of("Content-Type: application/pdf; name=\"from type.pdf\"") == "from type.pdf"
+    assert name_of("Content-Type: application/pdf; name=\"from type.pdf\"\r\nContent-Disposition: attachment; filename=\"from disposition.pdf\"") == "from disposition.pdf"
+    assert name_of("Content-Disposition: attachment; filename=\"from disposition.pdf\"\r\nContent-Type: application/pdf; name=\"from type.pdf\"") == "from disposition.pdf"
+    assert name_of("Content-Type: application/pdf; name=\"from type.pdf\"\r\nContent-Disposition: inline") == "from type.pdf"
+}
+
+test "file name: RFC 2047 encoded words, as mail programs write them" {
+    assert name_of("Content-Disposition: attachment; filename=\"=?UTF-8?B?c3rDoW1sYS5wZGY=?=\"") == "számla.pdf"
+    assert name_of("Content-Disposition: attachment;\r\n filename=\"=?iso-8859-2?Q?sz=E1ml=E1k_=F5sz.pdf?=\"") == "számlák ősz.pdf"
+    assert name_of("Content-Type: application/pdf; name=\"=?utf-8?Q?=C3=A1r?=\r\n =?utf-8?Q?lista.pdf?=\"") == "árlista.pdf"
+    assert name_of("Content-Type: application/pdf; name==?utf-8?Q?=C3=A1r.pdf?=") == "ár.pdf"
+}
+
+test "file name: raw 8-bit bytes" {
+    assert name_of("Content-Disposition: attachment; filename=\"számla.pdf\"") == "számla.pdf"
+    let text = std.bytes.Bytes.new()
+    text.push_str("Content-Disposition: attachment; filename=\"sz")
+    text.push_byte(0xE1)
+    text.push_str("mla.pdf\"\r\n\r\n")
+    let m = parse(text.view_of())
+    assert m.parts[0].name == "számla.pdf"
+}
+
+test "file name: RFC 2231 with a charset" {
+    assert name_of("Content-Disposition: attachment; filename*=UTF-8''sz%C3%A1mla%202024.pdf") == "számla 2024.pdf"
+    assert name_of("Content-Disposition: attachment; filename*=utf-8'hu'%C5%91sz.txt") == "ősz.txt"
+    assert name_of("Content-Disposition: attachment; filename*=iso-8859-2''%F5sz.txt") == "ősz.txt"
+    assert name_of("Content-Disposition: attachment; filename*=\"UTF-8''quoted%20too.txt\"") == "quoted too.txt"
+    assert name_of("Content-Type: text/plain; name*=windows-1250''%8Akoda.txt") == "Škoda.txt"
+    // The extended form wins over the plain one, whichever comes first.
+    assert name_of("Content-Disposition: attachment; filename=\"fallback.txt\"; filename*=UTF-8''%C3%A9l.txt") == "él.txt"
+    assert name_of("Content-Disposition: attachment; filename*=UTF-8''%C3%A9l.txt; filename=\"fallback.txt\"") == "él.txt"
+    // A bad escape is kept, a value without a charset is read as it is.
+    assert name_of("Content-Disposition: attachment; filename*=UTF-8''100%.txt") == "100%.txt"
+    assert name_of("Content-Disposition: attachment; filename*=plain.txt") == "plain.txt"
+}
+
+test "file name: RFC 2231 continuations" {
+    assert name_of("Content-Disposition: attachment;\r\n filename*0=\"a very long \";\r\n filename*1=\"file name \";\r\n filename*2=\"in pieces.txt\"") == "a very long file name in pieces.txt"
+    assert name_of("Content-Disposition: attachment;\r\n filename*0*=UTF-8''%C3%A1rv%C3%ADz;\r\n filename*1*=t%C5%B1r%C5%91;\r\n filename*2=\" tukor.pdf\"") == "árvíztűrő tukor.pdf"
+    // The pieces may come in any order.
+    assert name_of("Content-Disposition: attachment; filename*1=\"second.txt\"; filename*0=\"first \"") == "first second.txt"
+    // A character cut between two pieces.
+    assert name_of("Content-Disposition: attachment; filename*0*=utf-8''t%C5; filename*1*=%B1z.txt") == "tűz.txt"
+    assert name_of("Content-Type: application/pdf;\r\n name*0*=iso-8859-2''%F5;\r\n name*1*=sz.pdf") == "ősz.pdf"
+    // Pieces without a charset may hold encoded words.
+    assert name_of("Content-Disposition: attachment; filename*0=\"=?utf-8?Q?=C3=A1?=\"; filename*1=\"r.txt\"") == "ár.txt"
+}
+
+test "disposition and content id" {
+    let m = parse("Content-Disposition: INLINE; filename=a.png\r\nContent-ID:  <Part.1@Example.org> \r\n\r\n")
+    assert m.parts[0].disposition == "inline"
+    assert m.parts[0].content_id == "Part.1@Example.org"
+    let n = parse("Content-Disposition: Attachment\r\nContent-ID: bare@example.org\r\n\r\n")
+    assert n.parts[0].disposition == "attachment"
+    assert n.parts[0].content_id == "bare@example.org"
+    let o = parse("Content-Disposition: form-data; name=x\r\n\r\n")
+    assert o.parts[0].disposition == ""
+    assert o.parts[0].name == ""
+}
+
+test "boundary: quoted, bare, with odd characters" {
+    let m = parse("Content-Type: multipart/mixed; boundary=\"a b'()+_,-./:=?\"\r\n\r\n--a b'()+_,-./:=?\r\n\r\none\r\n--a b'()+_,-./:=?--\r\n")
+    assert m.parts.len() == 2
+    assert body_text("Content-Type: multipart/mixed; boundary=\"a b'()+_,-./:=?\"\r\n\r\n--a b'()+_,-./:=?\r\n\r\none\r\n--a b'()+_,-./:=?--\r\n", m.parts[1]) == "one"
+    let n = parse("Content-Type: multipart/mixed;\r\n\tboundary=----=_Part_1.2 ; charset=utf-8\r\n\r\n------=_Part_1.2\r\n\r\none\r\n------=_Part_1.2--\r\n")
+    assert n.parts.len() == 2
+    // White space after the boundary on its line is allowed.
+    let o = parse("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b  \r\n\r\none\r\n--b\t\r\n\r\ntwo\r\n--b--  \r\n")
+    assert o.parts.len() == 3
+}
+
+test "parse_addresses: the usual forms" {
+    let a = parse_addresses("Ada Example <ada@example.org>, bob@example.net, \"Example, Carol\" <carol@example.com>")
+    assert a.len() == 3
+    assert a[0].name == "Ada Example"
+    assert a[0].address == "ada@example.org"
+    assert a[1].name == ""
+    assert a[1].address == "bob@example.net"
+    assert a[2].name == "Example, Carol"
+    assert a[2].address == "carol@example.com"
+    assert parse_addresses("").len() == 0
+    assert parse_addresses(" , ,, ").len() == 0
+}
+
+test "parse_addresses: comments, quotes, spaces" {
+    let a = parse_addresses("dan@example.org (Dan Example), <erin@example.org>, Frank   Middle\r\n Example <frank@example.org>")
+    assert a.len() == 3
+    assert a[0].name == "Dan Example"
+    assert a[0].address == "dan@example.org"
+    assert a[1].name == ""
+    assert a[1].address == "erin@example.org"
+    assert a[2].name == "Frank Middle Example"
+    let b = parse_addresses("\"Quoted \\\"Nick\\\" Name\" <q@example.org>, Mixed \"Quoted Part\" Name <m@example.org>, Paren (inside (nested)) Name <p@example.org>")
+    assert b.len() == 3
+    assert b[0].name == "Quoted \"Nick\" Name"
+    assert b[1].name == "Mixed Quoted Part Name"
+    // A comment beside a name is shown with it, as mail programs do: "Name (Company)".
+    assert b[2].name == "Paren (inside (nested)) Name"
+    assert b[2].address == "p@example.org"
+    let c = parse_addresses("< spaced@example.org >, \"odd local\"@example.org, <\"very odd\"@example.org>")
+    assert c.len() == 3
+    assert c[0].address == "spaced@example.org"
+    assert c[1].address == "oddlocal@example.org"
+    assert c[2].address == "\"veryodd\"@example.org"
+}
+
+test "parse_addresses: encoded names are decoded after the list is split" {
+    // The decoded name holds a comma and angle brackets: they must not split it.
+    let a = parse_addresses("=?utf-8?Q?Kov=C3=A1cs=2C_=C3=81d=C3=A1m_=3Cboss=3E?= <adam@example.hu>, =?iso-8859-2?Q?Sz=F5ke_Eszter?= <eszter@example.hu>")
+    assert a.len() == 2
+    assert a[0].name == "Kovács, Ádám <boss>"
+    assert a[0].address == "adam@example.hu"
+    assert a[1].name == "Szőke Eszter"
+    let b = parse_addresses("\"=?utf-8?B?TmFneSDDiXZh?=\" <eva@example.hu>, =?utf-8?Q?K=C3=A9t?= =?utf-8?Q?_r=C3=A9sz?= <ketto@example.hu>")
+    assert b[0].name == "Nagy Éva"
+    assert b[1].name == "Két rész"
+    let c = parse_addresses("Tűz Oltó <tuz@example.hu>")
+    assert c[0].name == "Tűz Oltó"
+}
+
+test "parse_addresses: groups" {
+    let a = parse_addresses("undisclosed-recipients:;")
+    assert a.len() == 0
+    let b = parse_addresses("Team: one@example.org, Two Name <two@example.org>;, three@example.org")
+    assert b.len() == 3
+    assert b[0].address == "one@example.org"
+    assert b[0].name == ""
+    assert b[1].name == "Two Name"
+    assert b[2].address == "three@example.org"
+}
+
+test "parse_addresses: broken input gives what can be read" {
+    let a = parse_addresses("No Address Here")
+    assert a.len() == 1
+    assert a[0].name == "No Address Here"
+    assert a[0].address == ""
+    let b = parse_addresses("Open <open@example.org")
+    assert b.len() == 1
+    assert b[0].address == "open@example.org"
+    assert b[0].name == "Open"
+    let c = parse_addresses("\"never closed <x@example.org>")
+    assert c.len() == 1
+    let d = parse_addresses("(never closed x@example.org")
+    assert d.len() == 0 || d.len() == 1
+    let e = parse_addresses("a@example.org,,b@example.org,")
+    assert e.len() == 2
+    let f = parse_addresses("user@[IPv6:2001:db8::1]")
+    assert f.len() == 1
+    assert f[0].address == "user@[IPv6:2001:db8::1]"
+}
+
+test "header_raw gives parse_addresses the undecoded value" {
+    let src: [u8] = "X-Original-To: =?utf-8?Q?Kov=C3=A1cs=2C_=C3=81d=C3=A1m?= <adam@example.hu>\r\n\r\n"
+    let m = parse(src)
+    let .Some(raw) = header_raw(src, m, "x-original-to") else {
+        assert false
+        return
+    }
+    let a = parse_addresses(std.text.from_utf8_lossy(raw))
+    assert a.len() == 1
+    assert a[0].name == "Kovács, Ádám"
+}
+
+test "parse_date: RFC 5322" {
+    assert parse_date("Tue, 1 Jul 2003 10:52:37 +0200") == 1057049557
+    assert parse_date("1 Jul 2003 10:52:37 +0200") == 1057049557
+    assert parse_date("Tue, 01 Jul 2003 08:52:37 +0000") == 1057049557
+    assert parse_date("Tue, 1 Jul 2003 08:52:37 GMT") == 1057049557
+    assert parse_date("Tue, 1 Jul 2003 04:52:37 -0400 (EDT)") == 1057049557
+    assert parse_date("Tue, 1 Jul 2003 04:52:37 EDT") == 1057049557
+    assert parse_date("Tue, 1 Jul 2003 14:22:37 +0530") == 1057049557
+    assert parse_date("Thu, 1 Jan 1970 00:00:00 +0000") == 0
+    assert parse_date("Thu, 1 Jan 1970 00:00:01 +0000") == 1
+    assert parse_date("Sat, 29 Feb 2020 23:59:59 +0000") == 1583020799
+    assert parse_date("Wed, 30 Dec 2026 02:06:00 +0100") == 1798592760
+    assert parse_date("Fri, 31 Dec 1999 23:59:59 -0000") == 946684799
+}
+
+test "parse_date: obsolete and odd forms" {
+    // No seconds, no zone, folding, comments, two and three digit years.
+    assert parse_date("1 Jul 2003 08:52 +0000") == 1057049520
+    assert parse_date("1 Jul 2003 08:52:37") == 1057049557
+    assert parse_date("Tue,\r\n 1 Jul 2003\r\n 08:52:37 +0000") == 1057049557
+    assert parse_date("Tue (a day), 1 (first) Jul 2003 08:52:37 +0000 (UTC (really))") == 1057049557
+    assert parse_date("1 Jul 03 08:52:37 +0000") == 1057049557
+    assert parse_date("31 Dec 99 23:59:59 +0000") == 946684799
+    assert parse_date("31 Dec 099 23:59:59 +0000") == 946684799
+    // Month in full, lower case, a dot after the seconds, a colon in the zone, UT and Z.
+    assert parse_date("tue, 1 july 2003 08:52:37 ut") == 1057049557
+    assert parse_date("1 JUL 2003 08:52:37.123 Z") == 1057049557
+    assert parse_date("1 Jul 2003 10:52:37 +02:00") == 1057049557
+    // The form of C's asctime.
+    assert parse_date("Tue Jul  1 08:52:37 2003") == 1057049557
+    // A zone name that is not known counts as UTC.
+    assert parse_date("1 Jul 2003 08:52:37 XYZ") == 1057049557
+    assert parse_date("1 Jul 2003 10:52:37 CEST") == 1057049557
+}
+
+test "parse_date: what cannot be read is 0" {
+    assert parse_date("") == 0
+    assert parse_date("yesterday") == 0
+    assert parse_date("1 Jul 2003") == 0
+    assert parse_date("Jul 2003 08:52:37") == 0
+    assert parse_date("32 Jul 2003 08:52:37 +0000") == 0
+    assert parse_date("0 Jul 2003 08:52:37 +0000") == 0
+    assert parse_date("1 Foo 2003 08:52:37 +0000") == 0
+    assert parse_date("1 Jul 2003 25:52:37 +0000") == 0
+    assert parse_date("1 Jul 2003 08:61:37 +0000") == 0
+    assert parse_date("1 Jul 2003 08:52:99 +0000") == 0
+    assert parse_date("99999999999999999999 Jul 99999999999999999999 99999999999:99999999999:9999999999 +99999999999") == 0
+    assert parse_date("1 Jul 2003 08:52:37 +9999") == 1057049557
+    assert parse_date("((((") == 0
+    assert parse_date(":::") == 0
+    assert parse_date("1:2:3:4:5") == 0
+}
+
+test "parse_addresses: a comment is the name only when there is no other" {
+    let a = parse_addresses("Ada Example (Sales) <ada@example.org>, bob@example.net (Bob Example), <carol@example.org> (Carol)")
+    assert a.len() == 3
+    assert a[0].name == "Ada Example (Sales)"
+    assert a[0].address == "ada@example.org"
+    assert a[1].name == "Bob Example"
+    assert a[1].address == "bob@example.net"
+    assert a[2].name == "Carol"
+    assert a[2].address == "carol@example.org"
+    let c = parse_addresses("Dan Example <dan@example.org> (by way of a list)")
+    assert c[0].name == "Dan Example"
+    let b = parse_addresses("ada@example.org <ada@example.org>")
+    assert b.len() == 1
+    assert b[0].name == "ada@example.org"
+}
+
+test "parse_addresses: the whole value inside encoded words" {
+    // Some programs encode name and address together. Decode first, then split.
+    let a = parse_addresses("=?utf-8?Q?\"Kov=C3=A1cs_=C3=81d=C3=A1m\"_<adam@example.hu>?=")
+    assert a.len() == 1
+    assert a[0].name == "Kovács Ádám"
+    assert a[0].address == "adam@example.hu"
+    // The address cut between two words.
+    let b = parse_addresses("=?utf-8?Q?\"Sz=C5=91ke_Eszter\"_<eszter-a-long?=\r\n =?utf-8?Q?address@example.hu>?=")
+    assert b.len() == 1
+    assert b[0].name == "Szőke Eszter"
+    assert b[0].address == "eszter-a-longaddress@example.hu"
+    // Two mailboxes in the words, a comma inside the quoted name.
+    let c = parse_addresses("=?utf-8?Q?\"Kov=C3=A1cs,_=C3=81d=C3=A1m\"_<adam@example.hu>,_\"Nagy_=C3=89va\"_<eva@example.hu>?=")
+    assert c.len() == 2
+    assert c[0].name == "Kovács, Ádám"
+    assert c[1].address == "eva@example.hu"
+    let d = parse_addresses("=?utf-8?B?YWRhQGV4YW1wbGUub3Jn?=")
+    assert d.len() == 1
+    assert d[0].address == "ada@example.org"
+}
+
+test "boundary and charset in RFC 2231 pieces, as Gmail writes long boundaries" {
+    let src: [u8] = "Content-Type: multipart/ALTERNATIVE;\r\n\tboundary*0=b+first_part_of_a_long_boundary_;\r\n\tboundary*1=and_its_end\r\n\r\n--b+first_part_of_a_long_boundary_and_its_end\r\nContent-Type: TEXT/PLAIN;\r\n\tcharset*0=iso-;\r\n\tcharset*1=8859-2\r\n\r\none\r\n--b+first_part_of_a_long_boundary_and_its_end\r\nContent-Type: text/html; charset*=us-ascii'en'utf-8\r\n\r\ntwo\r\n--b+first_part_of_a_long_boundary_and_its_end--\r\n"
+    let m = parse(src)
+    assert m.parts.len() == 3
+    assert m.parts[0].kind == "multipart/alternative"
+    assert m.parts[1].number == "1"
+    assert m.parts[1].charset == "iso-8859-2"
+    assert m.parts[2].charset == "utf-8"
+    assert body_text(src, m.parts[2]) == "two"
+}

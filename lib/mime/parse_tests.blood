@@ -1,0 +1,588 @@
+namespace mime
+
+// Every message here is invented.
+
+/// Test messages are written with "\n" and turned into the CRLF that mail has on the wire.
+fn crlf(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 16)
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\n' { out.push_byte('\r') }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_vec()
+}
+
+/// "number kind" of every part, one per line: the shape of a message at a glance.
+fn shape(m: Message) -> str {
+    let out = ""
+    for p in m.parts {
+        if out.len() > 0 { out.push("\n") }
+        out.push("${p.number} ${p.kind}")
+    }
+    out
+}
+
+fn part_numbered(m: Message, number: str) -> u64 {
+    let i: u64 = 0
+    while i < m.parts.len() {
+        if m.parts[i].number == number && !m.parts[i].multipart { return i }
+        i += 1
+    }
+    9999
+}
+
+const PLAIN: str = r#"From: Ada Example <ada@example.org>
+To: Bob Example <bob@example.net>, carol@example.net
+Cc: "Example, Dan" <dan@example.com>
+Subject: Lunch on Friday
+Date: Tue, 1 Jul 2003 10:52:37 +0200
+Message-ID: <one.1234@example.org>
+In-Reply-To: <zero.99@example.net>
+References: <root.1@example.net> <zero.99@example.net>
+X-Custom: something
+
+Shall we meet at noon?
+Ada
+"#
+
+test "plain message: headers, one part numbered 1" {
+    let src = crlf(PLAIN)
+    let m = parse(src)
+    assert m.subject == "Lunch on Friday"
+    assert m.from.len() == 1
+    assert m.from[0].name == "Ada Example"
+    assert m.from[0].address == "ada@example.org"
+    assert m.to.len() == 2
+    assert m.to[1].address == "carol@example.net"
+    assert m.to[1].name == ""
+    assert m.cc.len() == 1
+    assert m.cc[0].name == "Example, Dan"
+    assert m.bcc.len() == 0
+    assert m.date == 1057049557
+    assert m.message_id == "one.1234@example.org"
+    assert m.in_reply_to == "zero.99@example.net"
+    assert m.references.len() == 2
+    assert m.references[0] == "root.1@example.net"
+    assert m.parts.len() == 1
+    let p = m.parts[0]
+    assert p.number == "1"
+    assert p.kind == "text/plain"
+    assert p.charset == ""
+    assert p.encoding == ""
+    assert !p.multipart
+    assert !p.cut_out
+    assert p.depth == 0
+    assert p.body_from == m.headers_to
+    assert p.body_to == src.len()
+    assert body_text(src, p) == "Shall we meet at noon?\r\nAda\r\n"
+    assert text_part(m) == .Some(0)
+    assert html_part(m) == .None
+    assert attachments(m).len() == 0
+}
+
+test "header: any top header, without regard to case, unfolded and decoded" {
+    let src = crlf(PLAIN)
+    let m = parse(src)
+    assert header(src, m, "x-custom") == .Some("something")
+    assert header(src, m, "SUBJECT") == .Some("Lunch on Friday")
+    assert header(src, m, "X-Missing") == .None
+    // A header name inside the body is not a header.
+    assert header(src, m, "Ada") == .None
+}
+
+test "bare LF line ends parse the same" {
+    let src: [u8] = PLAIN
+    let m = parse(src)
+    assert m.subject == "Lunch on Friday"
+    assert m.to.len() == 2
+    assert m.parts.len() == 1
+    assert body_text(src, m.parts[0]) == "Shall we meet at noon?\nAda\n"
+}
+
+test "folded headers are joined" {
+    let src = crlf("Subject: a subject that\n continues on a second\n\tand a third line\nTo: one@example.org,\n two@example.org\nContent-Type: text/plain;\n charset=\"ISO-8859-2\"\n\nbody\n")
+    let m = parse(src)
+    assert m.subject == "a subject that continues on a second\tand a third line"
+    assert m.to.len() == 2
+    assert m.to[1].address == "two@example.org"
+    assert m.parts[0].charset == "iso-8859-2"
+    assert header(src, m, "to") == .Some("one@example.org, two@example.org")
+}
+
+test "html only" {
+    let src = crlf("Subject: news\nContent-Type: text/html; charset=UTF-8\nContent-Transfer-Encoding: quoted-printable\n\n<p>caf=C3=A9</p>\n")
+    let m = parse(src)
+    assert shape(m) == "1 text/html"
+    assert m.parts[0].charset == "utf-8"
+    assert m.parts[0].encoding == "quoted-printable"
+    assert text_part(m) == .None
+    assert html_part(m) == .Some(0)
+    assert body_text(src, m.parts[0]) == "<p>café</p>\r\n"
+}
+
+const ALTERNATIVE: str = r#"Subject: two forms
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_alt_1"
+
+This text before the first boundary is not a part.
+--=_alt_1
+Content-Type: text/plain; charset=us-ascii
+
+plain form
+--=_alt_1
+Content-Type: text/html; charset=us-ascii
+
+<b>html form</b>
+--=_alt_1--
+This text after the last boundary is not a part.
+"#
+
+test "multipart/alternative" {
+    let src = crlf(ALTERNATIVE)
+    let m = parse(src)
+    assert shape(m) == " multipart/alternative\n1 text/plain\n2 text/html"
+    assert m.parts[0].multipart
+    assert m.parts[0].depth == 0
+    assert m.parts[1].depth == 1
+    assert text_part(m) == .Some(1)
+    assert html_part(m) == .Some(2)
+    assert attachments(m).len() == 0
+    // The line end before a boundary belongs to the boundary.
+    assert body_text(src, m.parts[1]) == "plain form"
+    assert body_text(src, m.parts[2]) == "<b>html form</b>"
+}
+
+const MIXED: str = r#"Subject: report
+Content-Type: multipart/mixed; boundary=outer
+
+--outer
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=utf-8
+
+see attached
+--inner
+Content-Type: multipart/related; boundary="rel"
+
+--rel
+Content-Type: text/html; charset=utf-8
+
+<img src="cid:logo@example.org">
+--rel
+Content-Type: image/png; name="logo.png"
+Content-ID: <logo@example.org>
+Content-Disposition: inline; filename="logo.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgo=
+--rel--
+--inner--
+--outer
+Content-Type: application/pdf; name="report.pdf"
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0x
+LjQK
+--outer
+Content-Type: text/plain; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+plain notes
+--outer--
+"#
+
+test "mixed with attachments and nested multiparts: numbers" {
+    let src = crlf(MIXED)
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 multipart/alternative\n1.1 text/plain\n1.2 multipart/related\n1.2.1 text/html\n1.2.2 image/png\n2 application/pdf\n3 text/plain"
+    assert m.parts[5].depth == 3
+    assert m.parts[5].content_id == "logo@example.org"
+    assert m.parts[5].disposition == "inline"
+    assert m.parts[5].name == "logo.png"
+    assert m.parts[6].disposition == "attachment"
+    assert m.parts[6].name == "report.pdf"
+    assert m.parts[6].encoding == "base64"
+    assert text_part(m) == .Some(2)
+    assert html_part(m) == .Some(4)
+    let files = attachments(m)
+    assert files.len() == 3
+    assert files[0] == 5
+    assert files[1] == 6
+    assert files[2] == 7
+    assert body_bytes(src, m.parts[6]) == std.bytes.of_str("%PDF-1.4\n")
+    assert body_bytes(src, m.parts[5]) == [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    assert body_text(src, m.parts[7]) == "plain notes"
+}
+
+const FORWARDED: str = r#"Subject: Fwd: old thread
+Content-Type: multipart/mixed; boundary=top
+
+--top
+Content-Type: text/plain
+
+see the forwarded message
+--top
+Content-Type: message/rfc822
+Content-Disposition: attachment; filename="old thread.eml"
+
+Subject: old thread
+From: someone@example.org
+Content-Type: multipart/mixed; boundary=fwd
+
+--fwd
+Content-Type: text/plain
+
+the old text
+--fwd
+Content-Type: image/jpeg; name="photo.jpg"
+Content-Transfer-Encoding: base64
+
+/9j/4AAQ
+--fwd--
+--top
+Content-Type: message/rfc822
+
+Subject: a second one, not multipart
+From: other@example.org
+
+only text
+--top--
+"#
+
+test "forwarded messages: parts are numbered under the message part" {
+    let src = crlf(FORWARDED)
+    let m = parse(src)
+    assert m.subject == "Fwd: old thread"
+    assert shape(m) == " multipart/mixed\n1 text/plain\n2 message/rfc822\n2 multipart/mixed\n2.1 text/plain\n2.2 image/jpeg\n3 message/rfc822\n3.1 text/plain"
+    assert m.parts[2].name == "old thread.eml"
+    assert m.parts[3].multipart
+    assert m.parts[3].depth == 2
+    assert m.parts[4].depth == 3
+    assert m.parts[7].depth == 2
+    assert body_text(src, m.parts[7]) == "only text"
+    // The message shows its own text, and each forwarded message is one file.
+    assert text_part(m) == .Some(1)
+    let files = attachments(m)
+    assert files.len() == 2
+    assert files[0] == 2
+    assert files[1] == 6
+    // The forwarded message is in the source as it is.
+    let inner = parse(src[m.parts[2].body_from..m.parts[2].body_to])
+    assert inner.subject == "old thread"
+    assert shape(inner) == " multipart/mixed\n1 text/plain\n2 image/jpeg"
+}
+
+test "a message that is only a forwarded message" {
+    let src = crlf("Content-Type: message/rfc822\n\nSubject: inner\nContent-Type: multipart/alternative; boundary=b\n\n--b\n\nplain\n--b\nContent-Type: text/html\n\n<p>html</p>\n--b--\n")
+    let m = parse(src)
+    assert shape(m) == "1 message/rfc822\n1 multipart/alternative\n1.1 text/plain\n1.2 text/html"
+}
+
+test "a forwarded message that is base64 is one leaf" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\nU3ViamVjdDogeAoKYm9keQo=\n--b--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 message/rfc822"
+    assert body_bytes(src, m.parts[1]) == std.bytes.of_str("Subject: x\n\nbody\n")
+}
+
+const CUT: str = r#"Subject: with files taken out
+Content-Type: multipart/mixed; boundary="Apple-Mail=_1"
+
+--Apple-Mail=_1
+Content-Type: multipart/alternative; boundary="Apple-Mail=_2"
+
+--Apple-Mail=_2
+Content-Type: text/plain; charset=utf-8
+
+the text stays
+--Apple-Mail=_2
+Content-Type: text/html; charset=utf-8
+
+<p>the text stays</p>
+--Apple-Mail=_2--
+--Apple-Mail=_1
+Content-Type: application/pdf; name="invoice 12.pdf"
+Content-Disposition: attachment; filename="invoice 12.pdf"
+Content-Transfer-Encoding: base64
+X-Apple-Content-Length: 249112
+
+--Apple-Mail=_1
+Content-Type: message/rfc822
+X-Apple-Content-Length: 5120
+
+--Apple-Mail=_1
+Content-Type: multipart/related; boundary="Apple-Mail=_3"
+
+--Apple-Mail=_3
+Content-Type: text/html
+
+<p>signature</p>
+--Apple-Mail=_3
+Content-Type: image/png
+Content-Id: <sig@example.org>
+Content-Transfer-Encoding: base64
+X-Apple-Content-Length:  812 
+
+--Apple-Mail=_3--
+--Apple-Mail=_1--
+"#
+
+test "X-Apple-Content-Length: the part is cut out, keeps its number and has no body" {
+    let src = crlf(CUT)
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 multipart/alternative\n1.1 text/plain\n1.2 text/html\n2 application/pdf\n3 message/rfc822\n4 multipart/related\n4.1 text/html\n4.2 image/png"
+    let pdf = m.parts[4]
+    assert pdf.cut_out
+    assert pdf.cut_len == 249112
+    assert pdf.name == "invoice 12.pdf"
+    assert pdf.body_from == pdf.body_to
+    assert body_bytes(src, pdf).len() == 0
+    // A message that was cut out is not looked into: nothing is numbered under it.
+    assert m.parts[5].cut_out
+    assert m.parts[5].cut_len == 5120
+    assert m.parts[8].cut_out
+    assert m.parts[8].cut_len == 812
+    assert m.parts[8].content_id == "sig@example.org"
+    assert !m.parts[2].cut_out
+    assert m.parts[2].cut_len == 0
+    // The second, unnamed HTML is neither the shown one nor a file.
+    let files = attachments(m)
+    assert files.len() == 3
+    assert files[0] == 4
+    assert files[1] == 5
+    assert files[2] == 8
+}
+
+test "a message that is one cut-out file is part 1" {
+    let src = crlf("Subject: scan\nContent-Type: application/pdf; name=scan.pdf\nContent-Transfer-Encoding: base64\nX-Apple-Content-Length: 1000\n\n")
+    let m = parse(src)
+    assert shape(m) == "1 application/pdf"
+    assert m.parts[0].cut_out
+    assert m.parts[0].cut_len == 1000
+    assert text_part(m) == .None
+    assert attachments(m).len() == 1
+}
+
+test "a cut-out text part is a file, not the text to show" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nshown\n--b\nContent-Type: text/plain; name=log.txt\nX-Apple-Content-Length: 99\n\n--b--\n")
+    let m = parse(src)
+    assert text_part(m) == .Some(1)
+    assert attachments(m).len() == 1
+    assert attachments(m)[0] == 2
+}
+
+test "missing final boundary: the last part runs to the end" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=xyz\n\n--xyz\nContent-Type: text/plain\n\nfirst\n--xyz\nContent-Type: text/html\n\n<p>cut off he")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 text/plain\n2 text/html"
+    assert body_text(src, m.parts[1]) == "first"
+    assert body_text(src, m.parts[2]) == "<p>cut off he"
+}
+
+test "missing final boundary in a nested multipart" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=out\n\n--out\nContent-Type: multipart/alternative; boundary=in\n\n--in\n\none\n--in\n\ntwo\n--out\n\nthree\n--out--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 multipart/alternative\n1.1 text/plain\n1.2 text/plain\n2 text/plain"
+    assert body_text(src, m.parts[3]) == "two"
+    assert body_text(src, m.parts[4]) == "three"
+}
+
+test "a boundary that starts like another one is not mistaken for it" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=ab\n\n--ab\nContent-Type: multipart/mixed; boundary=abc\n\n--abc\n\ninner one\n--abc\n\ninner two\n--abc--\n--ab\n\nouter two\n--ab--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 multipart/mixed\n1.1 text/plain\n1.2 text/plain\n2 text/plain"
+    assert body_text(src, m.parts[4]) == "outer two"
+}
+
+test "boundary text inside a line is not a boundary" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=b1\n\n--b1\n\nthe line --b1 is quoted here\nand here: --b1--\n--b1--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 text/plain"
+    assert body_text(src, m.parts[1]) == "the line --b1 is quoted here\r\nand here: --b1--"
+}
+
+test "multipart without any boundary line is shown as text" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=never\n\njust some text\n")
+    let m = parse(src)
+    assert shape(m) == "1 text/plain"
+    assert !m.parts[0].multipart
+    assert text_part(m) == .Some(0)
+}
+
+test "multipart with headers only has no parts under it" {
+    let src = crlf("Subject: only headers arrived\nContent-Type: multipart/mixed; boundary=b\n\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed"
+    assert text_part(m) == .None
+}
+
+test "multipart/digest: a part without a type is a message" {
+    let src = crlf("Content-Type: multipart/digest; boundary=d\n\n--d\n\nSubject: first\n\none\n--d\n\nSubject: second\n\ntwo\n--d--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/digest\n1 message/rfc822\n1.1 text/plain\n2 message/rfc822\n2.1 text/plain"
+}
+
+test "empty parts and parts without headers" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=e\n\n--e\n--e\n\n--e\n\ntext\n--e--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 text/plain\n2 text/plain\n3 text/plain"
+    assert body_bytes(src, m.parts[1]).len() == 0
+    assert body_bytes(src, m.parts[2]).len() == 0
+    assert body_text(src, m.parts[3]) == "text"
+    // The shown text is the first one that has any.
+    assert text_part(m) == .Some(3)
+}
+
+test "nesting deeper than the limit stops as a leaf" {
+    let text = ""
+    let i: u64 = 0
+    while i < 60 {
+        text.push("Content-Type: multipart/mixed; boundary=b${i}\n\n--b${i}\n")
+        i += 1
+    }
+    text.push("\nthe end\n")
+    let m = parse(crlf(text))
+    assert m.parts.len() == 33
+    assert m.parts[32].depth == 32
+    assert !m.parts[32].multipart
+}
+
+test "content type: case, parameters, comments, nonsense" {
+    let m = parse(crlf("Content-Type: TEXT/Plain ; Charset = \"UTF-8\" ; format=flowed\nContent-Transfer-Encoding: Quoted-Printable \n\nx"))
+    assert m.parts[0].kind == "text/plain"
+    assert m.parts[0].charset == "utf-8"
+    assert m.parts[0].encoding == "quoted-printable"
+    let n = parse(crlf("Content-Type: text\n\nx"))
+    assert n.parts[0].kind == "text/plain"
+    let o = parse(crlf("Content-Type: application/octet-stream (a comment); name=a.bin\n\nx"))
+    assert o.parts[0].kind == "application/octet-stream"
+    assert o.parts[0].name == "a.bin"
+}
+
+test "the first Content-Type wins when there are two" {
+    let m = parse(crlf("Content-Type: text/html\nContent-Type: text/plain\nSubject: one\nSubject: two\n\nx"))
+    assert m.parts[0].kind == "text/html"
+    assert m.subject == "one"
+}
+
+test "To in several headers is collected" {
+    let m = parse(crlf("To: a@example.org\nTo: b@example.org\nCc: c@example.org\nBcc: d@example.org\nReply-To: e@example.org\n\n"))
+    assert m.to.len() == 2
+    assert m.cc.len() == 1
+    assert m.bcc[0].address == "d@example.org"
+    assert m.reply_to[0].address == "e@example.org"
+}
+
+test "message ids without brackets and with spaces" {
+    let m = parse(crlf("Message-ID:   bare-id@example.org  \nIn-Reply-To: <a@b> (a comment) <c@d>\nReferences: <a@b>\n <c@d>,<e@f>\n\n"))
+    assert m.message_id == "bare-id@example.org"
+    assert m.in_reply_to == "a@b"
+    assert m.references.len() == 3
+    assert m.references[2] == "e@f"
+}
+
+test "no headers at all, and nothing at all" {
+    let m = parse("\njust a body\n")
+    assert m.headers_to == 1
+    assert shape(m) == "1 text/plain"
+    assert body_text("\njust a body\n", m.parts[0]) == "just a body\n"
+    let e = parse("")
+    assert e.parts.len() == 1
+    assert e.headers_to == 0
+    assert e.parts[0].body_from == 0
+    assert e.parts[0].body_to == 0
+    assert text_part(e) == .Some(0)
+}
+
+test "headers that end without an empty line" {
+    let src: [u8] = "Subject: no body\nFrom: a@example.org"
+    let m = parse(src)
+    assert m.subject == "no body"
+    assert m.from[0].address == "a@example.org"
+    assert m.headers_to == src.len()
+    assert m.parts[0].body_from == m.parts[0].body_to
+}
+
+test "garbage" {
+    let m = parse([0, 255, 254, 13, 10, 13, 13, 10, 0, 58, 58, 10, 45, 45, 10, 10, 61, 63, 61])
+    assert m.parts.len() == 1
+    let n = parse("::::\n:\n \n\t\n--\n----\nContent-Type: multipart/mixed; boundary=\"\"\n\n--\n--\n----\n")
+    assert n.parts.len() >= 1
+    let o = parse("Content-Type: multipart/mixed; boundary=-\n\n---\n---\n-----\n")
+    assert o.parts.len() >= 1
+    let p = parse("Content-Type: ;;;=;\"\nContent-Disposition: ;=\"\\\nContent-ID: <\nMessage-ID: >\nReferences: <<<>>><\nDate: ::::\nFrom: <<\"(\nTo: ((((\nX-Apple-Content-Length: 99999999999999999999999999999\n\n")
+    assert p.parts.len() == 1
+    assert p.parts[0].cut_out
+}
+
+test "emlx_message: the count on the first line" {
+    let file: [u8] = "20\nSubject: x\n\nbody 123\n<?xml version=\"1.0\"?><plist></plist>\n"
+    assert emlx_message(file) == .Some((3, 23))
+    if emlx_message(file) is .Some(r) {
+        let m = parse(file[r.0..r.1])
+        assert m.subject == "x"
+        assert body_text(file[r.0..r.1], m.parts[0]) == "body 123"
+    }
+    assert emlx_message("  12  \r\nabcdefghijklmnop") == .Some((8, 20))
+    // A count past the end of the file is cut to the file.
+    assert emlx_message("999\nabc") == .Some((4, 7))
+    assert emlx_message("0\n") == .Some((2, 2))
+    assert emlx_message("") == .None
+    assert emlx_message("12") == .None
+    assert emlx_message("Subject: x\n\n") == .None
+    assert emlx_message("99999999999999999999999\nabc") == .None
+}
+
+test "a named text file is not the text to show when another text is there" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain; name=\"log.txt\"\n\nlog lines\n--b\nContent-Type: text/plain\n\nthe message\n--b\nContent-Type: text/html; name=page.html\nContent-Disposition: inline\n\n<p>inline html</p>\n--b--\n")
+    let m = parse(src)
+    assert text_part(m) == .Some(2)
+    assert html_part(m) == .Some(3)
+    let files = attachments(m)
+    assert files.len() == 1
+    assert files[0] == 1
+    // When the named one is all there is, it is shown.
+    let only = parse(crlf("Content-Type: text/plain; name=\"body.txt\"\n\nthe only text\n"))
+    assert text_part(only) == .Some(0)
+    assert attachments(only).len() == 0
+}
+
+test "no empty line after the headers: the body starts at the first line that is no header" {
+    // Calendar messages kept by Exchange look like this.
+    let src: [u8] = "Subject: meeting\nContent-Type: text/calendar\nBEGIN:VCALENDAR\nATTENDEE;CN=Ada Example:mailto:ada@example.org\nEND:VCALENDAR\n"
+    let m = parse(src)
+    assert m.subject == "meeting"
+    assert m.parts[0].kind == "text/calendar"
+    // "BEGIN:VCALENDAR" still looks like a header; the line with a space in its name does not.
+    assert body_text(src, m.parts[0]) == "ATTENDEE;CN=Ada Example:mailto:ada@example.org\nEND:VCALENDAR\n"
+    assert m.headers_to == m.parts[0].body_from
+    let n = parse("Subject: one\nthis line is no header\nTo: late@example.org\n\nrest\n")
+    assert n.subject == "one"
+    assert n.to.len() == 0
+    assert body_text("Subject: one\nthis line is no header\nTo: late@example.org\n\nrest\n", n.parts[0]) == "this line is no header\nTo: late@example.org\n\nrest\n"
+}
+
+test "a line with a colon and no name does not end the headers" {
+    let m = parse(": \nSubject: kept\n:\nContent-Type: text/html\n\nbody")
+    assert m.subject == "kept"
+    assert m.parts[0].kind == "text/html"
+}
+
+test "a part without headers and without the empty line" {
+    let src = crlf("Content-Type: multipart/mixed; boundary=b\n\n--b\njust text, no headers\nsecond line\n--b--\n")
+    let m = parse(src)
+    assert shape(m) == " multipart/mixed\n1 text/plain"
+    assert body_text(src, m.parts[1]) == "just text, no headers\r\nsecond line"
+}
+
+test "the From line of a mailbox file and spaces before the colon" {
+    let m = parse("From ada@example.org Tue Jul  1 10:52:37 2003\nSubject : spaced\nTo\t: bob@example.net\n\nbody\n")
+    assert m.subject == "spaced"
+    assert m.to.len() == 1
+    assert body_text("From ada@example.org Tue Jul  1 10:52:37 2003\nSubject : spaced\nTo\t: bob@example.net\n\nbody\n", m.parts[0]) == "body\n"
+}

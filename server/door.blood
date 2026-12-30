@@ -1,0 +1,35 @@
+namespace applemaild
+
+// Who may ask. The server reads all mail, so a request must know the token, and must not come
+// from a web page: a page in a browser on this Mac can reach 127.0.0.1 too.
+
+/// Why a request is turned away, or `None` when it may come in.
+pub struct Refusal {
+    status: u16
+    code: str
+    message: str
+}
+
+/// Compares without stopping at the first difference, so the time says nothing about the token.
+pub fn same_secret(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() || a.len() == 0 { return false }
+    let differ: u8 = 0
+    for i in 0..a.len() { differ = differ | (a[i] ^ b[i]) }
+    differ == 0
+}
+
+/// The name this server is asked by. Any other `Host` means that a name on the internet was
+/// pointed at 127.0.0.1 to reach it from a web page (DNS rebinding).
+pub fn own_host(host: str, port: u16) -> bool {
+    host == "127.0.0.1:${port}" || host == "localhost:${port}"
+}
+
+pub fn refused(host: Option<str>, origin: Option<str>, auth: Option<str>, port: u16, token: str) -> Option<Refusal> {
+    if !own_host(host ?? "", port) { return .Some(Refusal { status: 403, code: "wrong_host", message: "ask for 127.0.0.1 or localhost, with the port" }) }
+    // Browsers name the page a request comes from; programs do not.
+    if origin is .Some(_) { return .Some(Refusal { status: 403, code: "from_a_page", message: "requests from web pages are refused" }) }
+    let given = auth ?? ""
+    let bytes: [u8] = given
+    if bytes.len() > 7 && fold(given[0..7]) == "bearer " && same_secret(bytes[7..bytes.len()], token) { return .None }
+    .Some(Refusal { status: 401, code: "no_token", message: "send Authorization: Bearer <token>; `applemaild token` prints it" })
+}

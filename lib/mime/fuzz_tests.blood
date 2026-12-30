@@ -1,0 +1,391 @@
+namespace mime
+
+// Nothing in this package may trap or fail, whatever it is given. These tests feed it random
+// bytes, mail-like token soup and damaged copies of valid messages, and call everything on
+// the result. A trap ends the test run, so passing means none happened.
+
+/// xorshift64: a random sequence that depends on the seed only.
+fn next_random(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+fn start_random(seed: u64, salt: u64) -> u64 {
+    let state: u64 = (seed ^ 0x9E37_79B9_7F4A_7C15) ^ (salt << 32)
+    if state == 0 { state = 1 }
+    let _ = next_random(mut state)
+    let _ = next_random(mut state)
+    state
+}
+
+/// Calls every public function on `src` and what `parse` made of it, and checks the promises
+/// that hold for any input.
+fn exercise(src: [u8]) {
+    let n = src.len()
+    let m = parse(src)
+    assert m.parts.len() >= 1
+    assert m.headers_to <= n
+    for p in m.parts {
+        assert p.body_from <= p.body_to
+        assert p.body_to <= n
+        assert p.depth <= 32
+        if !p.multipart {
+            let bytes = body_bytes(src, p)
+            let text = body_text(src, p)
+            assert bytes.len() <= p.body_to - p.body_from
+            assert body_len(src, p) == bytes.len()
+            assert std.bytes.is_valid_utf8(text)
+            let _ = text_fits(bytes, p.charset)
+        }
+        assert std.bytes.is_valid_utf8(p.name)
+        assert std.bytes.is_valid_utf8(p.kind)
+        let _ = charset_known(p.charset)
+    }
+    if text_part(m) is .Some(i) { assert i < m.parts.len() }
+    if html_part(m) is .Some(i) { assert i < m.parts.len() }
+    for i in attachments(m) { assert i < m.parts.len() }
+    for name in ["subject", "from", "to", "content-type", "x", ""] {
+        if header(src, m, name) is .Some(v) { assert std.bytes.is_valid_utf8(v) }
+        let _ = header_raw(src, m, name)
+    }
+    assert std.bytes.is_valid_utf8(m.subject)
+    assert std.bytes.is_valid_utf8(decode_words(src))
+    let text = std.text.from_utf8_lossy(src)
+    for a in parse_addresses(text) {
+        assert a.name.len() + a.address.len() > 0
+    }
+    let _ = parse_date(text)
+    for charset in ["utf-8", "us-ascii", "iso-8859-1", "iso-8859-2", "iso-8859-15", "windows-1250", "windows-1252", "utf-16", "utf-16le", "koi8-r", "nothing", ""] {
+        assert std.bytes.is_valid_utf8(decode_text(src, charset))
+    }
+    if emlx_message(src) is .Some(r) {
+        assert r.0 <= r.1
+        assert r.1 <= n
+        let inner = parse(src[r.0..r.1])
+        assert inner.parts.len() >= 1
+    }
+    // A part struct that does not belong to this source must not trap either.
+    let odd = Part {
+        number: "", kind: "", charset: "x", name: "", content_id: "", disposition: "", encoding: "base64",
+        body_from: n / 2, body_to: n * 3 + 7, cut_out: false, cut_len: 0, multipart: false, depth: 0,
+    }
+    let _ = body_text(src, odd)
+    assert body_len(src, odd) == body_bytes(src, odd).len()
+    let other = Part { encoding: "quoted-printable", body_from: 1, ..odd }
+    assert body_len(src, other) == body_bytes(src, other).len()
+}
+
+test "never traps: random bytes" (seed: u64) {
+    let state = start_random(seed, 1)
+    let round: u64 = 0
+    while round < 150 {
+        let len = next_random(mut state) % 400
+        let src = std.bytes.Bytes.with_capacity(len)
+        let i: u64 = 0
+        while i < len {
+            src.push_byte(next_random(mut state).to_u8())
+            i += 1
+        }
+        exercise(src.view_of())
+        round += 1
+    }
+}
+
+test "never traps: bytes that mail is made of" (seed: u64) {
+    let alphabet: [u8] = "\r\n\r\n\n\n  \t--==??::;;\"\"<>()*'%\\,@/.[]_abcBQq019"
+    let state = start_random(seed, 2)
+    let round: u64 = 0
+    while round < 150 {
+        let len = next_random(mut state) % 600
+        let src = std.bytes.Bytes.with_capacity(len)
+        let i: u64 = 0
+        while i < len {
+            let r = next_random(mut state)
+            if r % 23 == 0 {
+                src.push_byte((r >> 8).to_u8())
+            } else {
+                src.push_byte(alphabet[(r >> 8) % alphabet.len()])
+            }
+            i += 1
+        }
+        exercise(src.view_of())
+        round += 1
+    }
+}
+
+const SOUP: [str; 56] = [
+    "\r\n", "\r\n", "\n", "\r\n\r\n", "\r", " ", "\t", "--", "--b", "--b--", "--b1", "--b1--", "b", "=",
+    "Content-Type: ", "multipart/mixed", "multipart/alternative; ", "multipart/digest", "message/rfc822", "text/plain", "text/html; ",
+    "boundary=b", "boundary=\"b1\"", "boundary=", "charset=", "utf-8", "iso-8859-2", "utf-16",
+    "Content-Transfer-Encoding: ", "base64", "quoted-printable", "Content-Disposition: attachment; ",
+    "filename=", "filename*=", "filename*0*=", "filename*1=", "name*0=", "utf-8''%C3%A9", "'", "%", "\"", "\\",
+    "X-Apple-Content-Length: 12", "Subject: ", "From: ", "To: ", "Date: 1 Jul 2003 10:52:37 +0200",
+    "=?utf-8?Q?", "=?iso-8859-2?B?", "?=", "=C3", "w4E=", "<a@b>", ", ", "(", ":;",
+]
+
+test "never traps: mail-like token soup" (seed: u64) {
+    let state = start_random(seed, 3)
+    let round: u64 = 0
+    while round < 200 {
+        let tokens = next_random(mut state) % 120
+        let src = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < tokens {
+            let r = next_random(mut state)
+            if r % 31 == 0 {
+                src.push_byte((r >> 8).to_u8())
+            } else {
+                src.push_str(SOUP[(r >> 8) % 56])
+            }
+            i += 1
+        }
+        exercise(src.view_of())
+        round += 1
+    }
+}
+
+fn damaged(original: [u8], mut state: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(original.len() + 16)
+    // About one byte in sixty is dropped, doubled, replaced or followed by junk.
+    let i: u64 = 0
+    while i < original.len() {
+        let r = next_random(mut state)
+        let what = r % 240
+        if what == 0 {
+            // dropped
+        } else if what == 1 {
+            out.push_byte(original[i])
+            out.push_byte(original[i])
+        } else if what == 2 {
+            out.push_byte((r >> 8).to_u8())
+        } else if what == 3 {
+            out.push_byte(original[i])
+            out.push_byte('\n')
+        } else {
+            out.push_byte(original[i])
+        }
+        i += 1
+    }
+    // One time in four the end is cut off.
+    let r = next_random(mut state)
+    if r % 4 == 0 && out.len() > 0 { out.truncate((r >> 8) % out.len()) }
+    out.into_vec()
+}
+
+test "never traps: damaged copies of valid messages" (seed: u64) {
+    let state = start_random(seed, 4)
+    let originals: [Vec<u8>; 6] = [crlf(PLAIN), crlf(ALTERNATIVE), crlf(MIXED), crlf(FORWARDED), crlf(CUT), std.bytes.of_str(MIXED)]
+    let done: u64 = 0
+    let round: u64 = 0
+    while round < 60 {
+        for original in originals {
+            let src = damaged(original, mut state)
+            exercise(src)
+            done += 1
+        }
+        round += 1
+    }
+    assert done == 360
+}
+
+test "never traps: every prefix of a valid message" {
+    let src = crlf(FORWARDED)
+    let end: u64 = 0
+    while end <= src.len() {
+        exercise(src[0..end])
+        end += 1
+    }
+    assert end == src.len() + 1
+}
+
+/// Writes a random tree of parts as a message and, beside it, the "number kind" lines that
+/// `parse` must find. Returns nothing: `out` and `want` grow.
+fn write_entity(
+    mut state: u64, mut next_boundary: u64, depth: u64, leaf_number: str, container_number: str,
+    line_end: str, mut out: std.bytes.Bytes, mut want: str,
+) {
+    let r = next_random(mut state)
+    let choice = if depth >= 4 { 0 } else { r % 10 }
+    if choice >= 6 {
+        // A multipart. Boundaries are "b1", "b12", ...: some start like another one.
+        let kinds: [str; 3] = ["multipart/mixed", "multipart/alternative", "multipart/related"]
+        let kind = kinds[(r >> 8) % 3]
+        next_boundary += 1
+        let boundary = "b${next_boundary}"
+        want.push("${container_number} ${kind}\n")
+        out.push_str("Content-Type: ${kind}; boundary=\"${boundary}\"${line_end}${line_end}")
+        if (r >> 16) % 2 == 0 { out.push_str("a preamble${line_end}") }
+        let children = (r >> 24) % 4 + 1
+        let i: u64 = 1
+        while i <= children {
+            out.push_str("--${boundary}${line_end}")
+            let n = child_number(container_number, i)
+            write_entity(mut state, mut next_boundary, depth + 1, n, n, line_end, mut out, mut want)
+            out.push_str(line_end)
+            i += 1
+        }
+        // The closing line is missing now and then.
+        if (r >> 32) % 5 != 0 {
+            out.push_str("--${boundary}--${line_end}")
+            if (r >> 40) % 2 == 0 { out.push_str("an epilogue${line_end}") }
+        }
+    } else if choice == 5 {
+        // A forwarded message.
+        want.push("${leaf_number} message/rfc822\n")
+        out.push_str("Content-Type: message/rfc822${line_end}Content-Disposition: attachment${line_end}${line_end}")
+        out.push_str("Subject: forwarded${line_end}")
+        let first = "${leaf_number}.1"
+        write_entity(mut state, mut next_boundary, depth + 1, first, leaf_number, line_end, mut out, mut want)
+    } else {
+        let kinds: [str; 5] = ["text/plain", "text/html", "image/png", "application/pdf", "text/calendar"]
+        let kind = kinds[(r >> 8) % 5]
+        want.push("${leaf_number} ${kind}\n")
+        out.push_str("Content-Type: ${kind}${line_end}")
+        if (r >> 16) % 3 == 0 {
+            // Cut out by Apple Mail: headers and no body.
+            out.push_str("X-Apple-Content-Length: 1234${line_end}${line_end}")
+        } else {
+            out.push_str("${line_end}a body line${line_end}--b not a boundary${line_end}last line")
+        }
+    }
+}
+
+test "part numbers of random trees of parts" (seed: u64) {
+    let state = start_random(seed, 5)
+    let round: u64 = 0
+    while round < 60 {
+        let line_end = if next_random(mut state) % 3 == 0 { "\n" } else { "\r\n" }
+        let out = std.bytes.Bytes.new()
+        let want = ""
+        let next_boundary: u64 = 0
+        out.push_str("Subject: a tree${line_end}MIME-Version: 1.0${line_end}")
+        write_entity(mut state, mut next_boundary, 0, "1", "", line_end, mut out, mut want)
+        let m = parse(out.view_of())
+        let got = shape(m)
+        got.push("\n")
+        assert got == want
+        exercise(out.view_of())
+        round += 1
+    }
+}
+
+test "base64 decodes what the standard library encodes" (seed: u64) {
+    let state = start_random(seed, 6)
+    let round: u64 = 0
+    while round < 100 {
+        let len = next_random(mut state) % 300
+        let data = std.bytes.Bytes.with_capacity(len)
+        let i: u64 = 0
+        while i < len {
+            data.push_byte(next_random(mut state).to_u8())
+            i += 1
+        }
+        let encoded = std.enc.base64_str(data.view_of(), .Standard)
+        // Broken into lines of a random length, as mail has it.
+        let width = next_random(mut state) % 80 + 1
+        let lines = std.bytes.Bytes.new()
+        let e: [u8] = encoded
+        let at: u64 = 0
+        while at < e.len() {
+            let end = std.num.min(at + width, e.len())
+            lines.push_bytes(e[at..end])
+            lines.push_str("\r\n")
+            at = end
+        }
+        let p = leaf("base64", "", lines.len())
+        assert body_bytes(lines.view_of(), p) == data.into_vec()
+        round += 1
+    }
+}
+
+test "quoted-printable decodes what a simple encoder writes" (seed: u64) {
+    let state = start_random(seed, 7)
+    let round: u64 = 0
+    while round < 100 {
+        let len = next_random(mut state) % 300
+        let data = std.bytes.Bytes.with_capacity(len)
+        let encoded = std.bytes.Bytes.new()
+        let column: u64 = 0
+        let i: u64 = 0
+        while i < len {
+            let b = next_random(mut state).to_u8()
+            data.push_byte(b)
+            // Letters go as they are, every other byte as =XX; lines are cut with "=".
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+                encoded.push_byte(b)
+                column += 1
+            } else {
+                encoded.push_byte('=')
+                encoded.push_hex(b.to_u64(), 2, .Upper)
+                column += 3
+            }
+            if column > 70 {
+                encoded.push_str("=\r\n")
+                column = 0
+            }
+            i += 1
+        }
+        let p = leaf("quoted-printable", "", encoded.len())
+        assert body_bytes(encoded.view_of(), p) == data.into_vec()
+        round += 1
+    }
+}
+
+fn repeated(piece: str, times: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(piece.len() * times)
+    let i: u64 = 0
+    while i < times {
+        out.push_str(piece)
+        i += 1
+    }
+    out.into_vec()
+}
+
+// Headers built to make a careless parser take time squared. Each is 100 KB or more; with a
+// quadratic step in the way these would run for minutes.
+@timeout(ms: 20000)
+test "long hostile headers take time in proportion to their length" {
+    let pieces: [str; 14] = [
+        "=?utf-8?q?", "=?utf-8?b?", "=?", "?=", "=?utf-8?q?x?= ", "[:", ":", "(", "\"", "<", ",", ";", "a@b,", "filename*0*=x;",
+    ]
+    for piece in pieces {
+        let value = repeated(piece, 30000)
+        let text = std.text.from_utf8_lossy(value)
+        assert std.bytes.is_valid_utf8(decode_words(value))
+        let _ = parse_addresses(text)
+        let _ = parse_date(text)
+        let src = std.bytes.Bytes.new()
+        for name in ["Subject: ", "To: ", "Content-Type: text/plain; ", "Content-Disposition: attachment; ", "References: ", "Date: "] {
+            src.push_str(name)
+            src.push_bytes(value)
+            src.push_str("\r\n")
+        }
+        src.push_str("\r\n")
+        src.push_bytes(value)
+        let m = parse(src.view_of())
+        assert m.parts.len() == 1
+        assert body_len(src.view_of(), m.parts[0]) == value.len()
+    }
+}
+
+@timeout(ms: 20000)
+test "long hostile bodies take time in proportion to their length" {
+    // Boundary lines by the ten thousand, and lines that almost are one.
+    for piece in ["--b\r\n", "--b--\r\n", "--bb\r\n", "--b", "\r\n--b x\r\n", "--b\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n"] {
+        let src = std.bytes.Bytes.new()
+        src.push_str("Content-Type: multipart/mixed; boundary=b\r\n\r\n")
+        src.push_bytes(repeated(piece, 20000))
+        let m = parse(src.view_of())
+        assert m.parts.len() >= 1
+        assert m.parts.len() <= 40002
+    }
+    for encoding in ["quoted-printable", "base64"] {
+        for piece in ["=", "= ", " \t", "=\r\n", "====", "= =", "\r\n"] {
+            let body = repeated(piece, 50000)
+            let p = leaf(encoding, "utf-8", body.len())
+            assert body_len(body, p) == body_bytes(body, p).len()
+        }
+    }
+}

@@ -1,0 +1,305 @@
+namespace applemaild
+
+// The JSON the server answers with, one function per thing it shows. Nothing here decides what is
+// shown: that is `filter.blood` and `api.blood`.
+
+/// How a request was answered; the body is in the buffer the caller passed.
+pub struct Reply {
+    status: u16
+    kind: str
+    headers: str
+}
+
+pub fn json(status: u16) -> Reply {
+    Reply { status, kind: "application/json", headers: "" }
+}
+
+pub fn problem(mut o: std.bytes.Bytes, status: u16, code: str, message: str) -> u16 {
+    o.clear()
+    o.push_str("{\"error\":{")
+    j_str(mut o, "code", code)
+    j_str(mut o, "message", message)
+    close(mut o, '}')
+    close(mut o, '}')
+    status
+}
+
+/// `GET /v1/accounts`.
+fn put_accounts(mut o: std.bytes.Bytes, s: Snapshot) -> u16 {
+    o.push_byte('{')
+    open(mut o, "accounts", '[')
+    // One pass over the messages for all accounts.
+    let in_box: Vec<u64> = Vec.filled<u64>(s.mailboxes.len(), 0)
+    for i in 0..s.len() { in_box[s.mailbox[i].to_u64()] += 1 }
+    for a in 0..s.accounts.len() {
+        let acc = s.accounts[a]
+        let boxes: u64 = 0
+        let unread: u64 = 0
+        let total: u64 = 0
+        for b in 0..s.mailboxes.len() {
+            if s.mailboxes[b].account != a { continue }
+            boxes += 1
+            total += in_box[b]
+            if s.mailboxes[b].role == "inbox" { unread += s.mailboxes[b].unread }
+        }
+        o.push_byte('{')
+        j_str(mut o, "id", acc.id)
+        j_str(mut o, "kind", acc.kind)
+        j_str(mut o, "name", acc.name)
+        j_str(mut o, "address", acc.address)
+        j_num(mut o, "mailboxes", boxes)
+        j_num(mut o, "messages", total)
+        j_num(mut o, "unread", unread)
+        close(mut o, '}')
+    }
+    close(mut o, ']')
+    close(mut o, '}')
+    200
+}
+
+/// `GET /v1/mailboxes`.
+fn put_mailboxes(mut o: std.bytes.Bytes, s: Snapshot, q: [u8]) -> u16 {
+    let account = NONE
+    if query_value(q, "account") is .Some(id) {
+        account = find_account(s, id)
+        if account == NONE { return problem(mut o, 404, "not_found", "no such account") }
+    }
+    o.push_byte('{')
+    open(mut o, "mailboxes", '[')
+    for b in 0..s.mailboxes.len() {
+        let m = s.mailboxes[b]
+        if account != NONE && m.account != account.to_u64() { continue }
+        o.push_byte('{')
+        j_key(mut o, "id", m.key)
+        j_int(mut o, "rowid", m.rowid)
+        j_str(mut o, "account", s.accounts[m.account].id)
+        j_str(mut o, "name", m.name)
+        j_str(mut o, "path", m.path)
+        j_str(mut o, "role", m.role)
+        j_num(mut o, "messages", s.in_mailbox[b].len())
+        j_num(mut o, "unread", m.unread)
+        close(mut o, '}')
+    }
+    close(mut o, ']')
+    close(mut o, '}')
+    200
+}
+
+/// The changes after revision `since`, or `reset` when they are not all known or more than `most`.
+pub fn put_changes_since(mut o: std.bytes.Bytes, st: State, since: i64, most: u64) -> u16 {
+    o.push_byte('{')
+    j_num(mut o, "revision", st.revision)
+    // A client that is behind what is kept, or ahead of this run, starts over.
+    let oldest = if st.changes.len() > 0 { st.changes[0].revision } else { st.revision + 1 }
+    let reset = since < 0 || since.to_u64() > st.revision || (since.to_u64() + 1 < oldest && since.to_u64() < st.revision)
+    let from = st.changes.len()
+    if !reset { while from > 0 && st.changes[from - 1].revision > since.to_u64() { from -= 1 } }
+    if st.changes.len() - from > most { reset = true }
+    j_bool(mut o, "reset", reset)
+    open(mut o, "changes", '[')
+    if !reset {
+        for k in from..st.changes.len() {
+            let c = st.changes[k]
+            o.push_byte('{')
+            j_num(mut o, "revision", c.revision)
+            j_str(mut o, "what", c.what)
+            j_key(mut o, "id", c.key)
+            close(mut o, '}')
+        }
+    }
+    close(mut o, ']')
+    close(mut o, '}')
+    200
+}
+
+fn put_addr(mut o: std.bytes.Bytes, s: Snapshot, a: u32) {
+    o.push_byte('{')
+    if a != NONE {
+        j_str(mut o, "name", s.addr_name[a.to_u64()])
+        j_str(mut o, "address", s.addr_mail[a.to_u64()])
+    }
+    close(mut o, '}')
+}
+
+const KINDS: [str; 4] = ["to", "cc", "bcc", "to"]
+
+/// One message as lists show it: everything Mail's index knows, nothing from the message file.
+pub fn put_message(mut o: std.bytes.Bytes, s: Snapshot, i: u64) {
+    o.push_byte('{')
+    put_message_fields(mut o, s, i)
+    close(mut o, '}')
+}
+
+fn person(s: Snapshot, a: u32) -> str {
+    if a == NONE { return "" }
+    let name = s.addr_name[a.to_u64()]
+    if name.len() == 0 { return s.addr_mail[a.to_u64()].clone() }
+    "${name} <${s.addr_mail[a.to_u64()]}>"
+}
+
+/// A message in few words, for agents: only what is needed to pick one to read.
+pub fn put_brief(mut o: std.bytes.Bytes, s: Snapshot, i: u64) {
+    let b = s.mailboxes[s.mailbox[i].to_u64()]
+    j_key(mut o, "id", s.key[i])
+    let secs = std.num.clamp(s.received[i], 0, 4102444800)
+    j_str(mut o, "date", std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1000000000 }))
+    j_str(mut o, "from", person(s, s.sender[i]))
+    j_str(mut o, "subject", s.subject_of(i))
+    j_str(mut o, "in", b.role)
+    if s.bits[i] & READ == 0 { j_bool(mut o, "unread", true) }
+    if s.bits[i] & FLAGGED != 0 { j_bool(mut o, "flagged", true) }
+    if s.files[i] > 0 { j_num(mut o, "files", s.files[i].to_u64()) }
+}
+
+/// A list entry: every field, or the brief form when the request has `brief=1`.
+pub fn put_entry(mut o: std.bytes.Bytes, s: Snapshot, i: u64, brief: bool) {
+    o.push_byte('{')
+    put_fields(mut o, s, i, brief)
+    close(mut o, '}')
+}
+
+/// The same without the brackets, for an entry that says more.
+pub fn put_fields(mut o: std.bytes.Bytes, s: Snapshot, i: u64, brief: bool) {
+    if brief { put_brief(mut o, s, i) } else { put_message_fields(mut o, s, i) }
+}
+
+/// Where the next page starts: after the message at `last`. `page_start` reads it.
+pub fn put_next(mut o: std.bytes.Bytes, s: Snapshot, last: u64) {
+    key(mut o, "next")
+    o.push_byte('"')
+    o.push_i64(s.received[last])
+    o.push_byte('.')
+    o.push_i64(s.rowid[last])
+    o.push_str("\",")
+}
+
+/// The fields of `put_message`, without the brackets around them.
+pub fn put_message_fields(mut o: std.bytes.Bytes, s: Snapshot, i: u64) {
+    let b = s.mailboxes[s.mailbox[i].to_u64()]
+    j_key(mut o, "id", s.key[i])
+    j_int(mut o, "rowid", s.rowid[i])
+    j_str(mut o, "account", s.accounts[b.account].id)
+    j_key(mut o, "mailbox", b.key)
+    j_str(mut o, "role", b.role)
+    j_str(mut o, "subject", s.subject_of(i))
+    key(mut o, "from")
+    put_addr(mut o, s, s.sender[i])
+    for kind in 0..3 {
+        let any = false
+        let r = s.recip_from[i].to_u64()
+        while r < s.recip_from[i + 1].to_u64() {
+            if s.recip_kind[r].to_u64() == kind {
+                if !any { open(mut o, KINDS[kind], '['); any = true }
+                put_addr(mut o, s, s.recip_addr[r])
+            }
+            r += 1
+        }
+        if any { close(mut o, ']') }
+    }
+    j_int(mut o, "date", s.received[i])
+    j_int(mut o, "sent", s.sent[i])
+    j_bool(mut o, "read", s.bits[i] & READ != 0)
+    j_bool(mut o, "flagged", s.bits[i] & FLAGGED != 0)
+    j_bool(mut o, "answered", s.bits[i] & ANSWERED != 0)
+    j_bool(mut o, "forwarded", s.bits[i] & FORWARDED != 0)
+    j_int(mut o, "size", s.size[i])
+    j_num(mut o, "attachments", s.files[i].to_u64())
+    j_int(mut o, "conversation", s.conversation[i])
+    if s.label_from[i + 1] > s.label_from[i] {
+        open(mut o, "labels", '[')
+        let l = s.label_from[i].to_u64()
+        while l < s.label_from[i + 1].to_u64() {
+            o.push_byte('"')
+            push_key(mut o, s.mailboxes[s.label_box[l].to_u64()].key)
+            o.push_str("\",")
+            l += 1
+        }
+        close(mut o, ']')
+    }
+}
+
+/// One conversation as lists show it. `members` are positions, newest first.
+fn put_conversation(mut o: std.bytes.Bytes, s: Snapshot, id: i64, members: [u32], full: bool, brief: bool) {
+    let newest = members[0].to_u64()
+    o.push_byte('{')
+    j_int(mut o, "id", id)
+    j_str(mut o, "subject", s.subject_of(newest))
+    j_int(mut o, "date", s.received[newest])
+    j_num(mut o, "count", members.len())
+    let unread: u64 = 0
+    let files: u64 = 0
+    let flagged = false
+    let people: Vec<u32> = []
+    for m in members {
+        let i = m.to_u64()
+        if s.bits[i] & READ == 0 { unread += 1 }
+        if s.bits[i] & FLAGGED != 0 { flagged = true }
+        files += s.files[i].to_u64()
+        if s.sender[i] != NONE && people.len() < 8 && !people.contains(s.sender[i]) { people.push(s.sender[i]) }
+    }
+    j_num(mut o, "unread", unread)
+    j_bool(mut o, "flagged", flagged)
+    j_num(mut o, "attachments", files)
+    open(mut o, "people", '[')
+    for p in people { put_addr(mut o, s, p) }
+    close(mut o, ']')
+    j_key(mut o, "newest", s.key[newest])
+    if full {
+        // Oldest first, the order a conversation is read in.
+        open(mut o, "messages", '[')
+        let k = members.len()
+        while k > 0 {
+            k -= 1
+            put_entry(mut o, s, members[k].to_u64(), brief)
+        }
+        close(mut o, ']')
+    }
+    close(mut o, '}')
+}
+
+/// One thing that keeps failing, in the `errors` of `/v1/health`.
+fn put_error(mut o: std.bytes.Bytes, what: str, message: str) {
+    if message.len() == 0 { return }
+    o.push_byte('{')
+    j_str(mut o, "what", what)
+    j_str(mut o, "message", message)
+    close(mut o, '}')
+}
+
+/// `GET /v1/health`.
+pub fn put_health(mut o: std.bytes.Bytes, st: State) -> u16 {
+    o.push_byte('{')
+    let well = st.sync.error.len() == 0 && st.find.error.len() == 0
+    j_str(mut o, "status", if well { "ok" } else { "degraded" })
+    if !well {
+        open(mut o, "errors", '[')
+        put_error(mut o, "mail_index", st.sync.error)
+        put_error(mut o, "search_index", st.find.error)
+        close(mut o, ']')
+    }
+    j_int(mut o, "loaded", st.sync.loaded_s)
+    j_num(mut o, "revision", st.revision)
+    j_num(mut o, "messages", st.snap.len())
+    j_num(mut o, "mailboxes", st.snap.mailboxes.len())
+    j_num(mut o, "accounts", st.snap.accounts.len())
+    j_num(mut o, "load_us", st.snap.load_ns / 1000)
+    j_num(mut o, "reloads", st.sync.reloads)
+    j_num(mut o, "looks", st.sync.looks)
+    if st.google.len() > 0 {
+        open(mut o, "google", '[')
+        for g in st.google {
+            o.push_byte('{')
+            j_str(mut o, "address", g.address)
+            j_str(mut o, "state", g.state)
+            j_num(mut o, "arrived", g.arrived)
+            j_num(mut o, "checks", g.checks)
+            close(mut o, '}')
+        }
+        close(mut o, ']')
+    }
+    j_num(mut o, "requests", st.requests)
+    j_num(mut o, "indexed", st.store.indexed)
+    j_num(mut o, "ranked", st.find.index.rows.len())
+    close(mut o, '}')
+    200
+}

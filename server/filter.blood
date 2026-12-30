@@ -1,0 +1,173 @@
+namespace applemaild
+
+// What a request asks for: its query string, the things it names, and which messages match.
+
+/// What a list request asks for. A field left at its empty value does not filter.
+pub struct Filter {
+    account: u32
+    mailbox: u32
+    /// Per mailbox: true when it has the role that was asked for. Empty when no role was.
+    role: Vec<bool>
+    unread: bool
+    flagged: bool
+    files: bool
+    since: i64
+    until: i64
+    /// Per subject and per address: true when it holds every search word that may be there.
+    subject_hit: Vec<Vec<bool>>
+    prefix_hit: Vec<Vec<bool>>
+    addr_hit: Vec<Vec<bool>>
+    scope: str
+}
+
+/// True when the query has `name`, and not as 0 or false.
+pub fn is_on(q: [u8], name: str) -> bool {
+    let .Some(v) = query_value(q, name) else { return false }
+    v != "0" && v != "false"
+}
+
+fn number(q: [u8], name: str, fallback: i64) -> i64 {
+    if query_value(q, name) is .Some(v) { return std.num.parse_i64(v) ?? fallback }
+    fallback
+}
+
+/// A moment given as Unix seconds or as a day, `2026-12-29`, which means its first second (UTC).
+pub fn moment(q: [u8], name: str, fallback: i64) -> i64 {
+    let .Some(v) = query_value(q, name) else { return fallback }
+    let b: [u8] = v
+    if b.len() == 10 && b[4] == '-' && b[7] == '-' {
+        let y = std.num.parse_i64(v[0..4]) ?? 0
+        let m = std.num.parse_i64(v[5..7]) ?? 0
+        let d = std.num.parse_i64(v[8..10]) ?? 0
+        if y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { return fallback }
+        // Days since 1970-01-01, by the civil calendar.
+        let yy = if m <= 2 { y - 1 } else { y }
+        let era = yy / 400
+        let yoe = yy - era * 400
+        let mp = if m > 2 { m - 3 } else { m + 9 }
+        let doy = (153 * mp + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return (era * 146097 + doe - 719468) * 86400
+    }
+    std.num.parse_i64(v) ?? fallback
+}
+
+fn find_mailbox(s: Snapshot, id: str) -> u32 {
+    if parse_key(id) is .Some(k) {
+        for i in 0..s.mailboxes.len() { if s.mailboxes[i].key == k { return i.to_u32() } }
+        return NONE
+    }
+    let row = std.num.parse_i64(id) ?? -1
+    for i in 0..s.mailboxes.len() { if s.mailboxes[i].rowid == row { return i.to_u32() } }
+    NONE
+}
+
+fn find_account(s: Snapshot, id: str) -> u32 {
+    for i in 0..s.accounts.len() { if s.accounts[i].id == id { return i.to_u32() } }
+    NONE
+}
+
+/// The filter a query string describes, or the name of the value that names nothing.
+pub fn Filter.parse(s: Snapshot, q: [u8], words: bool) -> Result<Filter, str> {
+    let f = Filter {
+        account: NONE, mailbox: NONE, role: [], unread: is_on(q, "unread"), flagged: is_on(q, "flagged"), files: is_on(q, "attachments"),
+        since: moment(q, "since", std.i64.MIN), until: moment(q, "until", std.i64.MAX),
+        subject_hit: [], prefix_hit: [], addr_hit: [], scope: query_value(q, "in") ?? "any",
+    }
+    if query_value(q, "account") is .Some(id) {
+        f.account = find_account(s, id)
+        if f.account == NONE { return .Err("account") }
+    }
+    if query_value(q, "mailbox") is .Some(id) {
+        f.mailbox = find_mailbox(s, id)
+        if f.mailbox == NONE { return .Err("mailbox") }
+    }
+    if query_value(q, "role") is .Some(role) {
+        f.role = [b.role == role for b in s.mailboxes]
+    }
+    if words && query_value(q, "q") is .Some(text) {
+        for word in fold(text).split(" ") {
+            if word.len() == 0 { continue }
+            // Only the lists the search will look at are filled: each costs a pass over
+            // every distinct subject or address.
+            let subjects = f.scope != "from" && f.scope != "to"
+            let people = f.scope != "subject"
+            f.subject_hit.push(if subjects { hits_in(s.subject_blob, s.subject_ends, word) } else { [] })
+            f.prefix_hit.push(if subjects { [fold(t).contains(word) for t in s.prefixes] } else { [] })
+            f.addr_hit.push(if people { hits_in(s.addr_blob, s.addr_ends, word) } else { [] })
+        }
+    }
+    .Ok(f)
+}
+
+fn word_matches(f: Filter, s: Snapshot, i: u64, w: u64) -> bool {
+    let anywhere = f.scope == "any"
+    if anywhere || f.scope == "subject" {
+        if s.subject[i] != NONE && f.subject_hit[w][s.subject[i].to_u64()] { return true }
+        if s.prefix[i] != 0 && f.prefix_hit[w][s.prefix[i].to_u64()] { return true }
+    }
+    if (anywhere || f.scope == "from") && s.sender[i] != NONE && f.addr_hit[w][s.sender[i].to_u64()] { return true }
+    if anywhere || f.scope == "to" {
+        let r = s.recip_from[i].to_u64()
+        while r < s.recip_from[i + 1].to_u64() {
+            if s.recip_addr[r] != NONE && f.addr_hit[w][s.recip_addr[r].to_u64()] { return true }
+            r += 1
+        }
+    }
+    false
+}
+
+pub fn Filter.matches(f: Filter, s: Snapshot, i: u64) -> bool {
+    let own = s.mailbox[i].to_u64()
+    if f.account != NONE && s.mailboxes[own].account != f.account.to_u64() { return false }
+    if f.unread && s.bits[i] & READ != 0 { return false }
+    if f.flagged && s.bits[i] & FLAGGED == 0 { return false }
+    if f.files && s.files[i] == 0 { return false }
+    if s.received[i] < f.since || s.received[i] > f.until { return false }
+    if f.role.len() > 0 && !f.role[own] {
+        let found = false
+        let l = s.label_from[i].to_u64()
+        while l < s.label_from[i + 1].to_u64() && !found {
+            found = f.role[s.label_box[l].to_u64()]
+            l += 1
+        }
+        if !found { return false }
+    }
+    for w in 0..f.subject_hit.len() {
+        if !word_matches(f, s, i, w) { return false }
+    }
+    true
+}
+
+/// Where a page starts: the first position in `list` (or among all messages when `list` is
+/// empty and `all` is set) that comes after the message the cursor names.
+fn page_start(s: Snapshot, list: [u32], all: bool, cursor: str) -> u64 {
+    let dot = cursor.find(".") ?? cursor.len()
+    if dot == cursor.len() { return 0 }
+    let when = std.num.parse_i64(cursor[0..dot]) ?? std.i64.MAX
+    let row = std.num.parse_i64(cursor[dot + 1..cursor.len()]) ?? std.i64.MAX
+    let lo: u64 = 0
+    let hi: u64 = if all { s.len() } else { list.len() }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let i = if all { mid } else { list[mid].to_u64() }
+        let after = s.received[i] < when || (s.received[i] == when && s.rowid[i] < row)
+        if after { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// The position of the message an id names: its 16-letter key, or Mail's row number.
+pub fn find_message(s: Snapshot, id: str) -> Option<u64> {
+    if parse_key(id) is .Some(k) {
+        if s.by_key.get_view(k) is .Some(at) { return .Some(at.to_u64()) }
+        return .None
+    }
+    let row = std.num.parse_i64(id) ?? -1
+    if row < 0 || row.to_u64() >= s.by_rowid.len() || s.by_rowid[row.to_u64()] == NONE { return .None }
+    .Some(s.by_rowid[row.to_u64()].to_u64())
+}
+
+fn list_limit(q: [u8]) -> u64 {
+    std.num.clamp(number(q, "limit", 50), 1, 500).to_u64()
+}

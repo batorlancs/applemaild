@@ -1,0 +1,142 @@
+namespace applemaild
+
+// The MCP face: JSON-RPC over `POST /mcp`. Every tool reads; none can change mail. A tool
+// call becomes the same request a REST client would make, so both faces give the same answers.
+
+const TOOLS: str = r#"{"tools":[
+{"name":"mail_search","description":"Search all mail on this Mac, best match first. Words are also found in other forms, as parts of longer words and with typing mistakes, so do not repeat a word in several forms. It knows words, not meaning: ask in several ways at once, separated by |, for example: dentist invoice | zahnarzt rechnung | dental practice bill. Each way is 1 to 4 telling words, the ones the sender would have written; leave out words like mail or find, and add the other languages this mailbox is in. Names and codes work as they are. Each result has an id for mail_read, the words that matched, and a snippet. If the right mail is not there, ask again in other words. \"in\" changes how: best (default), all (every word must be there, newest first, \"quoted phrases\" and word* work), body, subject, from, to.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"in":{"type":"string","enum":["best","all","body","subject","from","to","any"]},"account":{"type":"string","description":"account id from mail_folders"},"mailbox":{"type":"string","description":"mailbox id from mail_folders"},"role":{"type":"string","enum":["inbox","sent","drafts","archive","all","trash","junk","other"]},"unread":{"type":"boolean"},"flagged":{"type":"boolean"},"attachments":{"type":"boolean"},"since":{"type":"string","description":"YYYY-MM-DD"},"until":{"type":"string","description":"YYYY-MM-DD"},"limit":{"type":"integer","default":20},"before":{"type":"string","description":"the \"next\" value of the page before"}},"required":["q"]}},
+{"name":"mail_list","description":"List mail, newest first, with the same filters as mail_search and no search words.","inputSchema":{"type":"object","properties":{"account":{"type":"string"},"mailbox":{"type":"string"},"role":{"type":"string","enum":["inbox","sent","drafts","archive","all","trash","junk","other"]},"unread":{"type":"boolean"},"flagged":{"type":"boolean"},"attachments":{"type":"boolean"},"since":{"type":"string"},"until":{"type":"string"},"limit":{"type":"integer","default":20},"before":{"type":"string"}}}},
+{"name":"mail_read","description":"Read one message: who, when, its text, and its files with their part numbers.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"max_chars":{"type":"integer","default":20000,"description":"cut the text after this many bytes"}},"required":["id"]}},
+{"name":"mail_conversation","description":"The whole conversation a message belongs to, oldest first.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"id of any message in it"}},"required":["id"]}},
+{"name":"mail_folders","description":"The mail accounts and their mailboxes, with ids, roles and counts.","inputSchema":{"type":"object","properties":{}}},
+{"name":"mail_file","description":"Where one file (attachment) of a message is on this Mac, to open or read it. Says so when Mail has not downloaded it.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"part":{"type":"string","description":"part number from mail_read"}},"required":["id","part"]}},
+{"name":"mail_status","description":"How many messages there are, how many are indexed for body search, and the current revision.","inputSchema":{"type":"object","properties":{}}}
+]}"#
+
+const ABOUT: str = "Read-only access to the mail that Apple Mail keeps on this Mac. Find messages with mail_search or mail_list, then read one with mail_read. Nothing here can send, move, delete or mark mail."
+
+fn rpc_open(mut o: std.bytes.Bytes, id: [u8]) {
+    o.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if id.len() == 0 { o.push_str("null") } else { o.push_bytes(id) }
+    o.push_byte(',')
+}
+
+fn rpc_error(mut o: std.bytes.Bytes, id: [u8], code: i64, message: str) {
+    o.clear()
+    rpc_open(mut o, id)
+    o.push_str("\"error\":{")
+    j_int(mut o, "code", code)
+    j_str(mut o, "message", message)
+    close(mut o, '}')
+    close(mut o, '}')
+}
+
+fn percent_encode(mut out: std.bytes.Bytes, v: [u8]) {
+    for c in v {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if plain { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// A tool's arguments as the query string of the REST request that does the same.
+fn arguments_as_query(args: std.json.Cursor, mut q: std.bytes.Bytes) fails { std.json.Bad } {
+    let it = args
+    while true {
+        let .Some(f) = it.next_field()? else { break }
+        let kind = f.value.kind()?
+        if kind == .Null || kind == .Array || kind == .Object { continue }
+        if q.len() > 0 { q.push_byte('&') }
+        percent_encode(mut q, f.key_raw)
+        q.push_byte('=')
+        if kind == .Str { percent_encode(mut q, f.value.as_str()?) } else { percent_encode(mut q, f.value.raw()?) }
+    }
+}
+
+fn text_item(mut o: std.bytes.Bytes, text: [u8]) {
+    o.push_str("{\"type\":\"text\",\"text\":")
+    std.json.push_str_bytes(mut o, text)
+    o.push_str("},")
+}
+
+fn call(mut st: State, name: str, q: std.bytes.Bytes, mut o: std.bytes.Bytes) -> bool needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+    let id = query_value(q.view_of(), "id") ?? ""
+    let part = query_value(q.view_of(), "part") ?? ""
+    // The tool's route, and what it asks for when the agent does not say: name, value.
+    let (route, always, name_of, value): (u32, str, str, str) = match name {
+        "mail_search" => (SEARCH, "&brief=1", "limit", "20"),
+        "mail_list" => (MESSAGES, "&brief=1", "limit", "20"),
+        "mail_read" => (MESSAGE, "", "max_chars", "20000"),
+        "mail_conversation" => (MESSAGE_CONVERSATION, "&brief=1", "", ""),
+        "mail_file" => (MESSAGE_FILE, "&path=1", "", ""),
+        "mail_status" => (HEALTH, "", "", ""),
+        "mail_folders" => (ACCOUNTS, "", "", ""),
+        _ => return false,
+    }
+    let ask = std.bytes.Bytes.new()
+    ask.push_bytes(q.view_of())
+    ask.push_str(always)
+    if name_of.len() > 0 && query_value(q.view_of(), name_of) is .None { ask.push_str("&${name_of}=${value}") }
+    let r = std.bytes.Bytes.new()
+    let reply = answer(mut st, route, id, part, ask.view_of(), mut r)
+    finish(mut r)
+    o.push_str("\"result\":{\"content\":[")
+    text_item(mut o, r.view_of())
+    if name == "mail_folders" {
+        r.clear()
+        let _ = answer(mut st, MAILBOXES, "", "", ask.view_of(), mut r)
+        finish(mut r)
+        text_item(mut o, r.view_of())
+    }
+    close(mut o, ']')
+    j_bool(mut o, "isError", reply.status >= 400)
+    close(mut o, '}')
+    true
+}
+
+/// Answers one JSON-RPC message. A notification gets status 202 and no body.
+pub fn mcp(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+    let c = std.json.Cursor.new(body)
+    let method = try { c.field("method")?.as_str()? } catch { _ => "" }
+    let id: Vec<u8> = try {
+        if c.opt_field("id")? is .Some(v) { v.raw()?.to_vec() } else { [] }
+    } catch { _ => [] }
+    if method.len() == 0 {
+        rpc_error(mut o, id, -32600, "not a JSON-RPC request")
+        return json(400)
+    }
+    if id.len() == 0 { return Reply { status: 202, kind: "application/json", headers: "" } }
+    rpc_open(mut o, id)
+    if method == "initialize" {
+        let version = try { c.field("params")?.field("protocolVersion")?.as_str()? } catch { _ => "2025-06-18" }
+        o.push_str("\"result\":{")
+        j_str(mut o, "protocolVersion", version)
+        o.push_str("\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"applemaild\",\"version\":\"0.1.0\"},")
+        j_str(mut o, "instructions", ABOUT)
+        close(mut o, '}')
+    } else if method == "ping" {
+        o.push_str("\"result\":{},")
+    } else if method == "tools/list" {
+        o.push_str("\"result\":")
+        o.push_str(TOOLS)
+        o.push_byte(',')
+    } else if method == "tools/call" {
+        let q = std.bytes.Bytes.new()
+        let name = try {
+            let params = c.field("params")?
+            if params.opt_field("arguments")? is .Some(args) { arguments_as_query(args, mut q)? }
+            params.field("name")?.as_str()?
+        } catch { _ => "" }
+        if !call(mut st, name, q, mut o) {
+            rpc_error(mut o, id, -32602, "no such tool")
+            return json(200)
+        }
+    } else {
+        rpc_error(mut o, id, -32601, "no such method")
+        return json(200)
+    }
+    close(mut o, '}')
+    json(200)
+}

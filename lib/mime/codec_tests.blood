@@ -1,0 +1,190 @@
+namespace mime
+
+fn leaf(encoding: str, charset: str, to: u64) -> Part {
+    Part {
+        number: "1", kind: "text/plain", charset: charset.clone(), name: "", content_id: "", disposition: "",
+        encoding: encoding.clone(), body_from: 0, body_to: to, cut_out: false, cut_len: 0, multipart: false, depth: 0,
+    }
+}
+
+fn base64(text: [u8]) -> Vec<u8> {
+    body_bytes(text, leaf("base64", "", text.len()))
+}
+
+fn quoted(text: [u8]) -> str {
+    body_text(text, leaf("quoted-printable", "utf-8", text.len()))
+}
+
+test "base64: padding, no padding, every remainder" {
+    assert base64("") == std.bytes.of_str("")
+    assert base64("TQ==") == std.bytes.of_str("M")
+    assert base64("TWE=") == std.bytes.of_str("Ma")
+    assert base64("TWFu") == std.bytes.of_str("Man")
+    assert base64("TQ") == std.bytes.of_str("M")
+    assert base64("TWE") == std.bytes.of_str("Ma")
+    assert base64("TWFuTQ") == std.bytes.of_str("ManM")
+    // One digit alone holds no whole byte.
+    assert base64("TWFuT") == std.bytes.of_str("Man")
+    assert base64("/+/+") == [0xFF, 0xEF, 0xFE]
+    assert base64("AAAA") == [0, 0, 0]
+}
+
+test "base64: odd line lengths, CRLF, LF, spaces and junk between digits" {
+    let want = std.bytes.of_str("The quick brown fox jumps over the lazy dog")
+    assert base64("VGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZw==") == want
+    assert base64("VGhlIHF1aWNrIGJyb3du\r\nIGZveCBqdW1wcyBvdmVy\r\nIHRoZSBsYXp5IGRvZw==\r\n") == want
+    assert base64("V\nGh\nlIH\nF1aW\nNrIGJ\nyb3duIG\nZveCBqdW\n1wcyBvdmVyIHRoZSBsYXp5IGRvZw==") == want
+    assert base64("VGhl IHF1\taWNr IGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZw\r\n\r\n") == want
+    assert base64("VGhl!IHF1*aWNr(IGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZw)") == want
+}
+
+test "base64: padding in the middle ends a group, and the rest still decodes" {
+    assert base64("TQ==TWE=TWFu") == std.bytes.of_str("MMaMan")
+    assert base64("====") == std.bytes.of_str("")
+    assert base64("=TWFu") == std.bytes.of_str("Man")
+}
+
+test "quoted-printable: escapes and soft line breaks" {
+    assert quoted("caf=C3=A9") == "café"
+    assert quoted("caf=c3=a9") == "café"
+    assert quoted("one long line that is =\r\ncut in two") == "one long line that is cut in two"
+    assert quoted("soft with LF =\nonly") == "soft with LF only"
+    assert quoted("soft with spaces after the sign =  \r\nstill joined") == "soft with spaces after the sign still joined"
+    assert quoted("a hard\r\nline break stays") == "a hard\r\nline break stays"
+    assert quoted("t=C5=\r\n=B1z") == "tűz"
+    assert quoted("ends with a soft break=") == "ends with a soft break"
+    assert quoted("ends with a soft break=\r\n") == "ends with a soft break"
+}
+
+test "quoted-printable: what is not valid is kept" {
+    assert quoted("a=ZZb") == "a=ZZb"
+    assert quoted("1 + 1 = 2") == "1 + 1 = 2"
+    assert quoted("x=4") == "x=4"
+    assert quoted("=") == ""
+    assert quoted("under_score stays in a body") == "under_score stays in a body"
+    assert quoted("=3D=3D") == "=="
+}
+
+test "quoted-printable: white space at a line end is dropped" {
+    assert quoted("trailing   \r\nnext") == "trailing\r\nnext"
+    assert quoted("trailing\t \nnext") == "trailing\nnext"
+    assert quoted("kept =20\r\nnext") == "kept  \r\nnext"
+    assert quoted("inner  spaces stay") == "inner  spaces stay"
+    assert quoted("at the very end  ") == "at the very end"
+}
+
+test "body_bytes: other encodings are returned as they are" {
+    let text: [u8] = "as =C3 it is\r\n"
+    assert body_bytes(text, leaf("7bit", "", text.len())) == std.bytes.of_str("as =C3 it is\r\n")
+    assert body_bytes(text, leaf("8bit", "", text.len())) == std.bytes.of_str("as =C3 it is\r\n")
+    assert body_bytes(text, leaf("", "", text.len())) == std.bytes.of_str("as =C3 it is\r\n")
+    assert body_bytes(text, leaf("x-something", "", text.len())) == std.bytes.of_str("as =C3 it is\r\n")
+}
+
+test "body_bytes: a range that does not fit the source is cut to it" {
+    let text: [u8] = "abc"
+    assert body_bytes(text, leaf("", "", 999)) == std.bytes.of_str("abc")
+    let p = leaf("", "", 2)
+    p.body_from = 50
+    assert body_bytes(text, p).len() == 0
+    p.body_from = 3
+    p.body_to = 1
+    assert body_bytes(text, p).len() == 0
+}
+
+test "body_text: charsets" {
+    let latin2: [u8] = [0xC1, 0x72, 0x76, 0xED, 0x7A, 0x74, 0xFB, 0x72, 0xF5]
+    assert body_text(latin2, leaf("8bit", "iso-8859-2", 9)) == "Árvíztűrő"
+    assert body_text(latin2, leaf("8bit", "windows-1250", 9)) == "Árvíztűrő"
+    // The same bytes read as western European give the well known wrong letters.
+    assert body_text(latin2, leaf("8bit", "iso-8859-1", 9)) == "Árvíztûrõ"
+    assert body_text(latin2, leaf("8bit", "windows-1252", 9)) == "Árvíztûrõ"
+    assert body_text([0xA4, 0xA6, 0xBC], leaf("", "iso-8859-15", 3)) == "€ŠŒ"
+    assert body_text([0xA4, 0xA6, 0xBC], leaf("", "iso-8859-1", 3)) == "¤¦¼"
+    assert body_text([0x80, 0x8A, 0x9F], leaf("", "windows-1252", 3)) == "€ŠŸ"
+    assert body_text([0x80, 0x8A, 0x9F], leaf("", "windows-1250", 3)) == "€Šź"
+    assert body_text("plain", leaf("", "us-ascii", 5)) == "plain"
+    assert body_text("tűz", leaf("", "utf-8", 4)) == "tűz"
+    assert body_text("tűz", leaf("", "UTF8", 4)) == "tűz"
+}
+
+test "body_text: through a transfer encoding" {
+    assert body_text("=C1rv=EDzt=FBr=F5 t=FCk=F6rf=FAr=F3g=E9p", leaf("quoted-printable", "iso-8859-2", 40)) == "Árvíztűrő tükörfúrógép"
+    assert body_text("wXJ27Xp0+3L1IHT8a/ZyZvpy82fpcA==", leaf("base64", "windows-1250", 32)) == "Árvíztűrő tükörfúrógép"
+    assert body_text("w4FydsOtenTFsXLFkQ==", leaf("base64", "utf-8", 20)) == "Árvíztűrő"
+}
+
+test "body_text: invalid bytes are replaced, never a failure" {
+    assert body_text([0x61, 0xFF, 0x62], leaf("", "utf-8", 3)) == "a\u{FFFD}b"
+    assert body_text([0xC5], leaf("", "utf-8", 1)) == "\u{FFFD}"
+    assert body_text([0xED, 0xA0, 0x80], leaf("", "utf-8", 3)).len() > 0
+    // 0x81 means nothing in windows-1252.
+    assert body_text([0x61, 0x81], leaf("", "windows-1252", 2)) == "a\u{FFFD}"
+}
+
+test "body_text: no charset, a wrong one and one that is not known" {
+    // Says ASCII, is UTF-8.
+    assert body_text("tűz", leaf("", "us-ascii", 4)) == "tűz"
+    // Says nothing, is UTF-8; says nothing, is Latin.
+    assert body_text("tűz", leaf("", "", 4)) == "tűz"
+    assert body_text([0x63, 0x61, 0x66, 0xE9], leaf("", "", 4)) == "café"
+    // Not known: UTF-8 when it fits, windows-1252 when not.
+    assert body_text("tűz", leaf("", "x-klingon", 4)) == "tűz"
+    assert body_text([0x63, 0x61, 0x66, 0xE9], leaf("", "gb2312", 4)) == "café"
+}
+
+test "body_text: byte order marks and UTF-16" {
+    assert body_text([0xEF, 0xBB, 0xBF, 0x68, 0x69], leaf("", "utf-8", 5)) == "hi"
+    assert body_text([0xFF, 0xFE, 0x68, 0x00, 0x51, 0x01], leaf("", "utf-16", 6)) == "hő"
+    assert body_text([0xFE, 0xFF, 0x00, 0x68, 0x01, 0x51], leaf("", "utf-16", 6)) == "hő"
+    assert body_text([0x00, 0x68, 0x01, 0x51], leaf("", "utf-16be", 4)) == "hő"
+    assert body_text([0x68, 0x00, 0x51, 0x01], leaf("", "utf-16le", 4)) == "hő"
+    // A surrogate pair, a lone surrogate and an odd byte at the end.
+    assert body_text([0x3D, 0xD8, 0x00, 0xDE], leaf("", "utf-16le", 4)) == "😀"
+    assert body_text([0x3D, 0xD8, 0x68, 0x00, 0x69], leaf("", "utf-16le", 5)) == "\u{FFFD}h\u{FFFD}"
+}
+
+test "decode_text, charset_known and text_fits" {
+    assert decode_text([0xF5, 0xFB], "ISO_8859-2") == "őű"
+    assert decode_text([0xF5, 0xFB], "\"iso-8859-2\"") == "őű"
+    assert charset_known("utf-8")
+    assert charset_known("ISO-8859-15")
+    assert charset_known("Windows-1250")
+    assert charset_known("us-ascii")
+    assert !charset_known("")
+    assert !charset_known("gb2312")
+    assert text_fits("abc", "us-ascii")
+    assert !text_fits("tűz", "us-ascii")
+    assert text_fits("tűz", "utf-8")
+    assert !text_fits([0xFF], "utf-8")
+    assert text_fits([0xF5], "iso-8859-2")
+    assert !text_fits([0x81], "windows-1252")
+    assert text_fits([0x81], "iso-8859-2")
+    assert !text_fits([0xE9], "")
+}
+
+test "body_len is the length of body_bytes" {
+    for text in ["", "TQ==", "TWE=", "TWFu", "TQ", "TWE", "TWFuT", "TQ==TWE=TWFu", "====", "VGhl IHF1\r\naWNr!"] {
+        let b: [u8] = text
+        assert body_len(b, leaf("base64", "", b.len())) == base64(b).len()
+    }
+    let q: [u8] = "caf=C3=A9 =\r\nmore  \r\n"
+    assert body_len(q, leaf("quoted-printable", "", q.len())) == 12
+    assert body_len(q, leaf("8bit", "", q.len())) == q.len()
+    assert body_len(q, leaf("", "", 999)) == q.len()
+}
+
+test "cut_size: the file behind a base64 length" {
+    let p = leaf("base64", "", 0)
+    p.cut_out = true
+    // 5700 bytes are 100 lines of 76 digits and LF.
+    p.cut_len = 7700
+    assert cut_size(p) == 5700
+    p.cut_len = 0
+    assert cut_size(p) == 0
+    p.cut_len = 0xFFFF_FFFF_FFFF_FFFF
+    assert cut_size(p) > 0
+    let q = leaf("7bit", "", 0)
+    q.cut_len = 1234
+    assert cut_size(q) == 1234
+}

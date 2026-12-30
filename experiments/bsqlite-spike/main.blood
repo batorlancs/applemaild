@@ -1,0 +1,49 @@
+namespace applemaild
+
+/// Spike: can Blood's own SQLite engine read Apple Mail's index, and how fast?
+/// Prints counts and timings only, never anything from a message.
+const NEWEST: str = "SELECT m.ROWID, m.date_received, m.read, m.flagged, s.subject, a.address, a.comment, b.url FROM messages m JOIN subjects s ON s.ROWID = m.subject LEFT JOIN addresses a ON a.ROWID = m.sender JOIN mailboxes b ON b.ROWID = m.mailbox WHERE m.deleted = 0 ORDER BY m.date_received DESC LIMIT 50"
+
+fn int_at(r: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    if r.cell(row, column) is .Some(v) {
+        match v {
+            .Int(i) => return i,
+            _ => return -1,
+        }
+    }
+    -1
+}
+
+fn ms(from: u64, to: u64) -> str {
+    let us = (to - from) / 1000
+    "${us / 1000}.${(us % 1000) / 100} ms"
+}
+
+pub fn main() fails { std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 0 {
+            std.sys.Stdio.write_out("usage: applemaild <path to Envelope Index>\n")?
+            return
+        }
+        let t0 = std.perf.now_ns()
+        let db: bsqlite.Database = bsqlite.Database.open(a[0])?
+        defer bsqlite.Database.close(move db)
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("open  ${ms(t0, t1)}\n")?
+        // Every further argument is one query: timed three times, rows counted.
+        let i: u64 = 1
+        while i < a.len() {
+            let line: str = ""
+            let rows: u64 = 0
+            for _ in 0..3 {
+                let from = std.perf.now_ns()
+                let got = db.query(a[i])?
+                rows = got.len()
+                line.push("  ${ms(from, std.perf.now_ns())}")
+            }
+            std.sys.Stdio.write_out("q${i}: ${rows} rows ${line}\n")?
+            i += 1
+        }
+    }
+}

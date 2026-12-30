@@ -1,0 +1,685 @@
+namespace htmltext
+
+/// What `to_text_with` may leave out.
+@derive(Copy)
+pub struct Options {
+    /// Keep the address of a link after its text, as `text <https://...>`. Turn it off for
+    /// a search index, where tracking addresses are only noise.
+    pub links: bool = true,
+}
+
+/// The HTML of an email as plain text: lines for blocks, `- ` for list items, `> ` for
+/// quoted replies, link addresses in angle brackets. Never fails and never traps, whatever
+/// the bytes are. The input is read as UTF-8; a byte that is not becomes U+FFFD.
+pub fn to_text(html: [u8]) -> str {
+    to_text_with(html, .{})
+}
+
+/// `to_text` with choices.
+pub fn to_text_with(html: [u8], opts: Options) -> str {
+    let o = Out { buf: std.bytes.Bytes.with_capacity(html.len() / 4 + 64) }
+    let p = Parser {
+        links: opts.links,
+        scratch: std.bytes.Bytes.new(),
+        url: std.bytes.Bytes.new(),
+    }
+    p.run(html, mut o)
+    std.bytes.Bytes.into_str_lossy(move o.buf)
+}
+
+/// The first `max_chars` characters of `text` on one line: white space collapsed to single
+/// spaces, invisible padding removed, cut between characters and never after a space.
+pub fn preview(text: str, max_chars: u64) -> str {
+    let d: [u8] = text
+    let n = d.len()
+    let out = std.bytes.Bytes.with_capacity(std.num.min(n, max_chars))
+    let count: u64 = 0
+    let gap = false
+    let prev: u8 = 0
+    let i: u64 = 0
+    while i < n && count < max_chars {
+        let b = d[i]
+        let len: u64 = 1
+        let visible = false
+        if b < 0x80 {
+            if b > 0x20 && b != 0x7f {
+                visible = true
+                prev = 0
+            } else if is_ws(b) {
+                gap = true
+            }
+        } else {
+            let cp = decode(d, i)
+            len = cp.len
+            match class_of(cp.c) {
+                .Visible => {
+                    visible = true
+                    prev = joins_after(cp.c)
+                }
+                .Space | .Nbsp => { gap = true }
+                .Hidden => {}
+                .Zwj => {
+                    visible = prev != 0 && !gap
+                    prev = 0
+                }
+                .Zwnj => {
+                    visible = prev == 2 && !gap
+                    prev = 0
+                }
+            }
+        }
+        if visible {
+            if gap && count > 0 {
+                if count + 1 >= max_chars { break }
+                out.push_byte(' ')
+                count += 1
+            }
+            gap = false
+            if is_bad_byte(d, i, len) {
+                out.push_scalar(REPLACEMENT)
+            } else {
+                out.push_bytes(d[i..i + len])
+            }
+            count += 1
+        }
+        i += len
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// True when `d[i]` is a byte that `decode` could not read as UTF-8.
+priv fn is_bad_byte(d: [u8], i: u64, len: u64) -> bool {
+    len == 1 && d[i] >= 0x80
+}
+
+// ---- output ----
+
+/// The text being built. Line breaks, spaces, cell gaps and list bullets are owed, not
+/// written, until visible text arrives: that is what keeps the text free of trailing
+/// spaces, leading blank lines and runs of blank lines.
+priv struct Out {
+    buf: std.bytes.Bytes,
+    /// Line breaks owed before the next visible text, 0 to 2.
+    nl: u8 = 0,
+    /// Spaces owed before the next visible text.
+    spaces: u64 = 0,
+    /// The current line already has visible text.
+    line_has_text: bool = false,
+    /// The current line holds nothing but non-breaking spaces: an empty line that shows.
+    nbsp_line: bool = false,
+    /// A table cell began after text on this line.
+    cell: bool = false,
+    /// A list item began and its bullet is not written yet.
+    bullet: bool = false,
+    list_depth: u64 = 0,
+    quote_depth: u64 = 0,
+    pre_depth: u64 = 0,
+    /// See `joins_after`.
+    prev: u8 = 0,
+    /// A link is waiting for its first visible text, to note where that text starts.
+    mark_pending: bool = false,
+    mark: u64 = 0,
+}
+
+/// Deeper nesting than this is not drawn, so a prefix has a fixed largest size.
+priv const MAX_DEPTH: u64 = 8
+
+/// Pays what is owed. Call it before writing visible bytes.
+priv fn Out.open_line(mut o: Out) {
+    if o.line_has_text {
+        if o.cell {
+            o.buf.push_byte('\t')
+            o.cell = false
+        } else if o.spaces > 0 {
+            o.push_spaces(o.spaces)
+        }
+    } else {
+        // Nothing that is only white space may come first in the text.
+        let first = o.buf.len() == 0
+        if !first {
+            if o.nl > 0 { o.buf.push_byte('\n') }
+            if o.nl > 1 { o.buf.push_byte('\n') }
+        }
+        o.nl = 0
+        let q = std.num.min(o.quote_depth, MAX_DEPTH)
+        while q > 0 {
+            o.buf.push_str("> ")
+            q -= 1
+        }
+        if o.bullet {
+            if o.list_depth > 1 && !(first && o.quote_depth == 0) {
+                o.push_spaces(2 * (std.num.min(o.list_depth, MAX_DEPTH) - 1))
+            }
+            o.buf.push_str("- ")
+            o.bullet = false
+        }
+        if o.spaces > 0 && o.buf.len() > 0 { o.push_spaces(o.spaces) }
+        o.line_has_text = true
+        o.nbsp_line = false
+        o.cell = false
+    }
+    o.spaces = 0
+    if o.mark_pending {
+        o.mark = o.buf.len()
+        o.mark_pending = false
+    }
+}
+
+priv fn Out.push_spaces(mut o: Out, count: u64) {
+    let at = o.buf.len()
+    o.buf.resize(at + count, ' ')
+}
+
+/// The next text starts on a new line, after at least `min` line breaks (2 is a blank line).
+priv fn Out.break_line(mut o: Out, min: u8) {
+    if o.nbsp_line {
+        o.nbsp_line = false
+        if o.nl < 2 { o.nl += 1 }
+    }
+    if o.nl < min { o.nl = min }
+    o.end_line()
+}
+
+/// A `<br>`: one more line break, so two in a row leave a blank line.
+priv fn Out.hard_break(mut o: Out) {
+    if o.nl < 2 { o.nl += 1 }
+    o.nbsp_line = false
+    o.end_line()
+}
+
+priv fn Out.end_line(mut o: Out) {
+    o.line_has_text = false
+    o.spaces = 0
+    o.cell = false
+    o.prev = 0
+}
+
+priv fn Out.space(mut o: Out) {
+    if o.line_has_text { o.spaces = 1 }
+    o.prev = 0
+}
+
+/// White space inside `<pre>`, which is kept: line feeds break the line, spaces count.
+priv fn Out.pre_space(mut o: Out, b: u8) {
+    if b == '\n' {
+        o.hard_break()
+    } else if b == ' ' {
+        o.spaces += 1
+    } else if b == '\t' {
+        o.spaces += 4
+    }
+    o.prev = 0
+}
+
+/// Adds text whose character references are already decoded.
+priv fn Out.text(mut o: Out, d: [u8]) {
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        let b = d[i]
+        if b > 0x20 && b < 0x7f {
+            // Take the whole run at once. One space between two visible bytes is written
+            // as it is either way, so it stays in the run.
+            let j = i + 1
+            while j < n {
+                let c = d[j]
+                if c > 0x20 && c < 0x7f {
+                    j += 1
+                } else if c == ' ' && j + 1 < n && d[j + 1] > 0x20 && d[j + 1] < 0x7f {
+                    j += 2
+                } else {
+                    break
+                }
+            }
+            o.open_line()
+            o.buf.push_bytes(d[i..j])
+            o.prev = 0
+            i = j
+        } else if b >= 0x80 {
+            i += o.wide(d, i)
+        } else {
+            if is_ws(b) {
+                if o.pre_depth > 0 { o.pre_space(b) } else { o.space() }
+            }
+            i += 1
+        }
+    }
+}
+
+/// Adds the character above U+007F at `d[i]` and returns how many bytes it took.
+priv fn Out.wide(mut o: Out, d: [u8], i: u64) -> u64 {
+    let cp = decode(d, i)
+    match class_of(cp.c) {
+        .Visible => {
+            o.open_line()
+            if is_bad_byte(d, i, cp.len) {
+                o.buf.push_scalar(REPLACEMENT)
+            } else {
+                o.buf.push_bytes(d[i..i + cp.len])
+            }
+            o.prev = joins_after(cp.c)
+        }
+        .Space => {
+            if o.pre_depth > 0 { o.spaces += 1 } else { o.space() }
+        }
+        .Nbsp => {
+            if o.pre_depth > 0 {
+                o.spaces += 1
+            } else if o.line_has_text {
+                o.spaces = 1
+            } else {
+                o.nbsp_line = true
+            }
+            o.prev = 0
+        }
+        .Hidden => {}
+        .Zwj => {
+            if o.prev != 0 && o.spaces == 0 && o.line_has_text {
+                o.buf.push_bytes(d[i..i + cp.len])
+            }
+            o.prev = 0
+        }
+        .Zwnj => {
+            if o.prev == 2 && o.spaces == 0 && o.line_has_text {
+                o.buf.push_bytes(d[i..i + cp.len])
+            }
+            o.prev = 0
+        }
+    }
+    cp.len
+}
+
+// ---- reading the markup ----
+
+/// Where a tag ends and where the value of the one attribute the caller asked for is.
+@derive(Copy)
+priv struct TagEnd {
+    /// The index after the closing `>`, or the length of the input when it never comes.
+    next: u64,
+    found: bool,
+    from: u64,
+    to: u64,
+}
+
+priv struct Parser {
+    links: bool,
+    /// Decoded text of the run or attribute in hand.
+    scratch: std.bytes.Bytes,
+    /// The cleaned address of the link being closed.
+    url: std.bytes.Bytes,
+    /// Inside `<head>`: text is not shown.
+    in_head: bool = false,
+    link_open: bool = false,
+    href_from: u64 = 0,
+    href_to: u64 = 0,
+    /// The last `<p>` had a Word class (`MsoNormal`), which Outlook sets without margins.
+    p_tight: bool = false,
+    /// No `"` and no `'` at or after these indexes. Without them, a page of tags with
+    /// unclosed quotes would be searched to its end once per tag.
+    no_dq: u64 = std.u64.MAX,
+    no_sq: u64 = std.u64.MAX,
+}
+
+priv fn Parser.run(mut p: Parser, src: [u8], mut o: Out) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(src, i, n, '<')
+        if lt > i && !p.in_head { p.text_run(src, i, lt, mut o) }
+        if lt + 1 >= n { break }
+        let c = src[lt + 1]
+        if is_alpha(c) {
+            i = p.start_tag(src, lt + 1, mut o)
+        } else if c == '/' {
+            i = p.end_tag(src, lt + 2, mut o)
+        } else if c == '!' {
+            i = after_declaration(src, lt)
+        } else if c == '?' {
+            i = after_gt(src, lt + 2)
+        } else {
+            if !p.in_head { o.text("<") }
+            i = lt + 1
+        }
+    }
+    p.close_link(src, mut o)
+}
+
+priv fn Parser.text_run(mut p: Parser, src: [u8], from: u64, to: u64, mut o: Out) {
+    if std.bytes.find_byte(src, from, to, '&') < to {
+        p.scratch.clear()
+        html.decode_entities_into(src[from..to], .Data, mut p.scratch)
+        o.text(p.scratch.view_of())
+    } else {
+        o.text(src[from..to])
+    }
+}
+
+/// Handles the start tag whose name begins at `at` and returns where to read on.
+priv fn Parser.start_tag(mut p: Parser, src: [u8], at: u64, mut o: Out) -> u64 {
+    let name_to = name_end(src, at)
+    let kind = kind_of(src, at, name_to)
+    if p.in_head && !(kind is .Other | .Script | .Style | .Title | .Head) {
+        p.in_head = false
+    }
+    match kind {
+        .Other | .Inline | .Body => p.scan_tag(src, name_to, "").next,
+        .Block | .Row => {
+            o.break_line(1)
+            p.scan_tag(src, name_to, "").next
+        }
+        .Para => {
+            o.break_line(2)
+            p.scan_tag(src, name_to, "").next
+        }
+        .P => {
+            let t = p.scan_tag(src, name_to, "class")
+            p.p_tight = t.found && std.bytes.starts_with(src[t.from..t.to], "Mso")
+            o.break_line(if p.p_tight { 1 } else { 2 })
+            t.next
+        }
+        .Br => {
+            o.hard_break()
+            p.scan_tag(src, name_to, "").next
+        }
+        .Li => {
+            o.break_line(1)
+            o.bullet = true
+            p.scan_tag(src, name_to, "").next
+        }
+        .List => {
+            o.break_line(1)
+            o.list_depth += 1
+            p.scan_tag(src, name_to, "").next
+        }
+        .Cell => {
+            if o.line_has_text { o.cell = true }
+            p.scan_tag(src, name_to, "").next
+        }
+        .Quote => {
+            o.break_line(2)
+            o.quote_depth += 1
+            p.scan_tag(src, name_to, "").next
+        }
+        .Pre => {
+            o.break_line(2)
+            o.pre_depth += 1
+            p.scan_tag(src, name_to, "").next
+        }
+        .Link => {
+            p.close_link(src, mut o)
+            let t = p.scan_tag(src, name_to, "href")
+            if t.found && p.links && !p.in_head {
+                p.link_open = true
+                p.href_from = t.from
+                p.href_to = t.to
+                o.mark_pending = true
+            }
+            t.next
+        }
+        .Img => {
+            let t = p.scan_tag(src, name_to, "alt")
+            if t.found && t.to > t.from {
+                o.space()
+                p.scratch.clear()
+                html.decode_entities_into(src[t.from..t.to], .Attribute, mut p.scratch)
+                o.text(p.scratch.view_of())
+                o.space()
+            }
+            t.next
+        }
+        .Script => after_close(src, p.scan_tag(src, name_to, "").next, "script"),
+        .Style => after_close(src, p.scan_tag(src, name_to, "").next, "style"),
+        .Title => after_close(src, p.scan_tag(src, name_to, "").next, "title"),
+        .Head => {
+            p.in_head = true
+            p.scan_tag(src, name_to, "").next
+        }
+    }
+}
+
+/// Handles the end tag whose name should begin at `at` and returns where to read on.
+priv fn Parser.end_tag(mut p: Parser, src: [u8], at: u64, mut o: Out) -> u64 {
+    let n = src.len()
+    if at >= n { return n }
+    if src[at] == '>' { return at + 1 }
+    if !is_alpha(src[at]) { return after_gt(src, at) }
+    let name_to = name_end(src, at)
+    match kind_of(src, at, name_to) {
+        .Other | .Inline | .Img | .Cell | .Script | .Style | .Title | .Body => {}
+        .Block | .Row => o.break_line(1),
+        .Para => o.break_line(2),
+        .P => o.break_line(if p.p_tight { 1 } else { 2 }),
+        .Br => o.hard_break(),
+        .Li => {
+            o.bullet = false
+            o.break_line(1)
+        }
+        .List => {
+            o.bullet = false
+            if o.list_depth > 0 { o.list_depth -= 1 }
+            o.break_line(1)
+        }
+        .Quote => {
+            o.break_line(2)
+            if o.quote_depth > 0 { o.quote_depth -= 1 }
+        }
+        .Pre => {
+            o.break_line(2)
+            if o.pre_depth > 0 { o.pre_depth -= 1 }
+        }
+        .Link => p.close_link(src, mut o),
+        .Head => { p.in_head = false }
+    }
+    p.scan_tag(src, name_to, "").next
+}
+
+/// Ends the open link: when its text is not its address, the address follows the text.
+priv fn Parser.close_link(mut p: Parser, src: [u8], mut o: Out) {
+    if !p.link_open { return }
+    p.link_open = false
+    if o.mark_pending {
+        o.mark_pending = false
+        return
+    }
+    p.url.clear()
+    if std.bytes.find_byte(src, p.href_from, p.href_to, '&') < p.href_to {
+        p.scratch.clear()
+        html.decode_entities_into(src[p.href_from..p.href_to], .Attribute, mut p.scratch)
+        clean_url(p.scratch.view_of(), mut p.url)
+    } else {
+        clean_url(src[p.href_from..p.href_to], mut p.url)
+    }
+    let url = p.url.view_of()
+    if !is_web(url) { return }
+    if same_address(o.buf.view_range(o.mark, o.buf.len()), url) { return }
+    o.buf.push_str(" <")
+    o.buf.push_bytes(url)
+    o.buf.push_byte('>')
+    o.prev = 0
+}
+
+/// Reads the attributes of a tag from `at` to its `>`, and finds the value of the
+/// attribute named `want` (`""` for none). A `>` inside a quoted value does not end the tag.
+priv fn Parser.scan_tag(mut p: Parser, src: [u8], at: u64, want: str) -> TagEnd {
+    let n = src.len()
+    let end = TagEnd { next: n, found: false, from: 0, to: 0 }
+    let broken = false
+    let i = at
+    while i < n {
+        let c = src[i]
+        if c == '>' {
+            end.next = i + 1
+            return end
+        }
+        if broken && c == '<' {
+            end.next = i
+            return end
+        }
+        if is_ws(c) || c == '/' {
+            i += 1
+            continue
+        }
+        let name_from = i
+        i += 1
+        while i < n && !ends_attr_name(src[i], broken) { i += 1 }
+        let name_to = i
+        while i < n && is_ws(src[i]) { i += 1 }
+        if i >= n || src[i] != '=' { continue }
+        i += 1
+        while i < n && is_ws(src[i]) { i += 1 }
+        if i >= n { break }
+        let q = src[i]
+        let from = i
+        let to = i
+        let quoted = false
+        if q == '"' || q == '\'' {
+            let close = p.find_quote(src, i + 1, q)
+            if close < n {
+                quoted = true
+                from = i + 1
+                to = close
+                i = close + 1
+            } else {
+                // The quote never closes. A browser would take the rest of the message as
+                // the value; this reads the value as if it had no quotes, and lets the tag
+                // end at the next `<` as well, so the tags that follow are still read.
+                broken = true
+                from = i + 1
+            }
+        }
+        if !quoted {
+            i = from
+            while i < n && !is_ws(src[i]) && src[i] != '>' && !(broken && src[i] == '<') { i += 1 }
+            to = i
+        }
+        if !end.found && want.len() > 0 && std.bytes.eq_ignore_ascii_case(src, name_from, name_to, want) {
+            end.found = true
+            end.from = from
+            end.to = to
+        }
+    }
+    end
+}
+
+/// True when `c` cannot be part of an attribute name. Letters are above `>`, so the
+/// first test settles nearly every byte.
+priv fn ends_attr_name(c: u8, broken: bool) -> bool {
+    c <= '>' && (is_ws(c) || c == '/' || c == '>' || c == '=' || (broken && c == '<'))
+}
+
+/// The index of the next quote `q` at or after `from`, or the length of the input.
+priv fn Parser.find_quote(mut p: Parser, src: [u8], from: u64, q: u8) -> u64 {
+    let n = src.len()
+    let limit = if q == '"' { p.no_dq } else { p.no_sq }
+    if from >= limit { return n }
+    let at = std.bytes.find_byte(src, from, n, q)
+    if at >= n {
+        if q == '"' { p.no_dq = from } else { p.no_sq = from }
+    }
+    at
+}
+
+/// The end of the element name that begins at `at`.
+priv fn name_end(src: [u8], at: u64) -> u64 {
+    let n = src.len()
+    let i = at
+    while i < n && !is_ws(src[i]) && src[i] != '/' && src[i] != '>' { i += 1 }
+    i
+}
+
+/// The index after the next `>` at or after `at`.
+priv fn after_gt(src: [u8], at: u64) -> u64 {
+    let n = src.len()
+    if at >= n { return n }
+    let gt = std.bytes.find_byte(src, at, n, '>')
+    if gt >= n { n } else { gt + 1 }
+}
+
+/// The index after the comment or declaration that begins with `<!` at `lt`. A comment
+/// runs to `-->`, so a conditional comment for Outlook goes with all that is in it.
+priv fn after_declaration(src: [u8], lt: u64) -> u64 {
+    let n = src.len()
+    if lt + 3 < n && src[lt + 2] == '-' && src[lt + 3] == '-' {
+        let at = lt + 4
+        if at >= n { return n }
+        if src[at] == '>' { return at + 1 }
+        if at + 1 < n && src[at] == '-' && src[at + 1] == '>' { return at + 2 }
+        let close = std.bytes.find(src, at, n, "-->")
+        return if close >= n { n } else { close + 3 }
+    }
+    after_gt(src, lt + 2)
+}
+
+/// The index after the end tag `</name>` that closes an element whose content is not
+/// markup (`script`, `style`, `title`), searching from `at`.
+priv fn after_close(src: [u8], at: u64, name: str) -> u64 {
+    let n = src.len()
+    let i = at
+    while i < n {
+        let lt = std.bytes.find_byte(src, i, n, '<')
+        let name_to = lt + 2 + name.len()
+        if name_to > n { return n }
+        if src[lt + 1] == '/' && std.bytes.eq_ignore_ascii_case(src, lt + 2, name_to, name) {
+            if name_to == n { return n }
+            let c = src[name_to]
+            if is_ws(c) || c == '/' || c == '>' { return after_gt(src, name_to) }
+        }
+        i = lt + 1
+    }
+    n
+}
+
+/// Writes the address `v` so that it is one token: no white space or control characters,
+/// no angle brackets, only whole characters.
+priv fn clean_url(v: [u8], mut out: std.bytes.Bytes) {
+    let d = std.bytes.trim_ascii(v)
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        let from = i
+        while i < n && d[i] > 0x20 && d[i] < 0x7f && d[i] != '<' && d[i] != '>' { i += 1 }
+        if i > from { out.push_bytes(d[from..i]) }
+        if i >= n { break }
+        let b = d[i]
+        if b >= 0x80 {
+            let cp = decode(d, i)
+            if !is_bad_byte(d, i, cp.len) && class_of(cp.c) is .Visible {
+                out.push_bytes(d[i..i + cp.len])
+            }
+            i += cp.len
+            continue
+        }
+        if b == ' ' {
+            out.push_str("%20")
+        } else if b == '<' {
+            out.push_str("%3C")
+        } else if b == '>' {
+            out.push_str("%3E")
+        }
+        i += 1
+    }
+}
+
+priv fn is_web(url: [u8]) -> bool {
+    let n = url.len()
+    (n > 7 && std.bytes.eq_ignore_ascii_case(url, 0, 7, "http://"))
+        || (n > 8 && std.bytes.eq_ignore_ascii_case(url, 0, 8, "https://"))
+}
+
+/// True when the text of a link is its address, with or without the scheme and a last `/`.
+priv fn same_address(text: [u8], url: [u8]) -> bool {
+    std.bytes.eq(bare_address(std.bytes.trim_ascii(text)), bare_address(url))
+}
+
+priv fn bare_address(d: [u8]) -> [u8] from { d } {
+    let n = d.len()
+    let from: u64 = 0
+    if n >= 8 && std.bytes.eq_ignore_ascii_case(d, 0, 8, "https://") {
+        from = 8
+    } else if n >= 7 && std.bytes.eq_ignore_ascii_case(d, 0, 7, "http://") {
+        from = 7
+    }
+    let to = n
+    if to > from && d[to - 1] == '/' { to -= 1 }
+    d[from..to]
+}

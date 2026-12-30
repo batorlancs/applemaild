@@ -1,0 +1,71 @@
+namespace applemaild
+
+// Live updates: `GET /v1/events` stays open and tells a client what changed, as it happens.
+//
+// Every event is the same JSON as an answer of `/v1/changes`, so a client has one piece of code
+// for both. The first event comes at once: what the client missed since the revision it names,
+// or `reset`, which means "load your lists again". After that there is one event per revision.
+
+/// The most changes one event lists. A client that is further behind loads its lists again.
+const EVENT_CHANGES: u64 = 2000
+
+/// Who listens to the changes, in the hub.
+const LISTENERS: str = "changes"
+
+/// The event that takes a client from revision `since` to now.
+pub fn event_since(st: State, since: i64) -> http.SseFrame {
+    let o = std.bytes.Bytes.new()
+    let _ = put_changes_since(mut o, st, since, EVENT_CHANGES)
+    finish(mut o)
+    http.SseFrame { event: "changes", id: "${st.revision}", data: std.bytes.Bytes.into_str_lossy(move o) }
+}
+
+/// The revision a client has: what its last event said when it comes back after a break (the
+/// `Last-Event-ID` header, which `EventSource` sends by itself), else `since` in the address.
+pub fn client_revision(last_event: Option<str>, q: [u8]) -> i64 {
+    if last_event is .Some(v) { return std.num.parse_i64(v) ?? -1 }
+    std.num.parse_i64(query_value(q, "since") ?? "") ?? -1
+}
+
+/// The whole server: the stream, and `Api` for everything else.
+layer Live(state: view std.sync.Shared<std.sync.Mutex<State>>): http.Exchange needs { http.App, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add_stream(.Get, "/v1/events", EVENTS)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // `Api` answers what the door refuses, for this route like for the others.
+        if req.route_id() != EVENTS || http.unmatched_response(req) is .Some(_) || door_says(state, req) is .Some(_) { return .Reply(http.App.handle(mut req)) }
+        let since = client_revision(req.header("last-event-id"), req.query())
+        let first = std.sync.Shared.with_mutex(state, { mut st => st.requests += 1; event_since(st, since) })
+        // Requests and ticks run on one thread, so nothing can happen between these two.
+        let _ = http.SseHub.subscribe(meta.conn_id, LISTENERS)
+        let _ = http.SseHub.push_to(meta.conn_id, first)
+        // A comment every 15 s shows both sides that the other is still there.
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { max_queue_bytes: 1048576, heartbeat_ms: 15000, write_timeout_ms: 30000 } }
+    }
+}
+
+/// Five times a second: looks after everything that follows Mail, then tells the listeners.
+layer Tick(state: view std.sync.Shared<std.sync.Mutex<State>>, bench: view std.sync.Shared<std.sync.Mutex<Bench>>): http.Ticker needs { http.SseHub, sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let news = std.sync.Shared.with_mutex(state, { mut st =>
+            let now = std.perf.now_ns()
+            st.keep_fresh(now)
+            st.follow_store(now)
+            let changed = st.refresh(now)
+            let arrived = st.follow_files(now)
+            if (changed || arrived) && st.cfg.auto_index { let _ = start_indexer(st.cfg) }
+            std.sync.Shared.with_mutex(bench, { mut b => let _ = st.follow_find(mut b, now) })
+            let frame: Option<http.SseFrame> = .None
+            if st.revision > st.told {
+                frame = .Some(event_since(st, st.told.to_i64()))
+                st.told = st.revision
+            }
+            frame
+        })
+        if news is .Some(f) { let _ = http.SseHub.publish(LISTENERS, f) }
+        .Continue
+    }
+}

@@ -1,0 +1,84 @@
+namespace applemaild
+
+// applemaild's own folder, for this user only: the token, what Google gave, and copies of files
+// that were inside a message. The search store in it is `server/store.blood`'s.
+
+/// A file name with nothing in it that means something in a path.
+pub fn safe_name(name: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    let b: [u8] = name
+    for c in b {
+        if c == '/' || c == 0 || c == ':' { safe.push_byte('_') } else { safe.push_byte(c) }
+    }
+    let leaf = std.bytes.Bytes.into_str_lossy(move safe)
+    if leaf.len() == 0 || leaf.starts_with(".") { return "file${leaf}" }
+    leaf
+}
+
+pub fn key_text(key: u64) -> str {
+    let id = std.bytes.Bytes.new()
+    push_key(mut id, key)
+    std.bytes.Bytes.into_str_lossy(move id)
+}
+
+/// Writes a file that was inside a message into applemaild's own folder, so a program that
+/// wants a path can have one. The name is reduced to what is safe in a path.
+pub fn keep_file(data_dir: str, key: u64, part: str, name: str, move bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    let dir = "${data_dir}/files/${key_text(key)}/${part}"
+    let path = "${dir}/${safe_name(name)}"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes)?
+        .Some(path)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Makes applemaild's own folder, for this user only: it holds the text of all mail.
+pub fn make_own_dir(data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(data_dir)? { return }
+    let cut = data_dir.rfind("/") ?? 0
+    if cut > 0 { std.sys.Fs.make_dir_all(data_dir[0..cut])? }
+    std.sys.Fs.create_dir_mode(data_dir, 448)?
+}
+
+/// Keeps what Google gave for one account, in a file and a folder only this user can read.
+pub fn keep_google(data_dir: str, address: str, text: str) -> bool needs { std.sys.Fs } {
+    if !plain_address(address) { return false }
+    try {
+        make_own_dir(data_dir)?
+        make_own_dir("${data_dir}/google")?
+        std.sys.Fs.write("${data_dir}/google/${address}", std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn forget_google(data_dir: str, address: str) -> bool needs { std.sys.Fs } {
+    if !plain_address(address) { return false }
+    try { std.sys.Fs.remove("${data_dir}/google/${address}")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// An address that can only be the name of a file in that folder.
+fn plain_address(address: str) -> bool {
+    if !address.contains("@") || address.contains("..") || address.len() > 200 { return false }
+    for c in std.bytes.of_str(address) { if c <= 32 || c == 47 || c == 92 || c >= 127 { return false } }
+    true
+}
+
+/// The token a request must bring, from `token` in applemaild's own folder. Made at the first
+/// start: 32 random bytes as hex, in a file and a folder only this user can read.
+pub fn own_token(data_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = "${data_dir}/token"
+    if std.sys.Fs.exists(path)? {
+        let kept = (std.sys.Fs.read_text(path) ?? "").trim().clone()
+        if kept.len() >= 32 { return kept }
+    }
+    make_own_dir(data_dir)?
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789abcdef"
+    for b in std.sys.Random.bytes(32)? {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 15).to_u64()])
+    }
+    std.sys.Fs.write(path, out.view_of().to_vec())?
+    std.bytes.Bytes.into_str_lossy(move out)
+}

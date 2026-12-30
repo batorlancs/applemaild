@@ -1,0 +1,10 @@
+Package {
+    name: "sqlite3"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs, .Clock, .Stdio, .Process, .Net, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strlen"]
+        macos: Link { libs: ["sqlite3"] }
+    }
+}

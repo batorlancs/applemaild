@@ -1,0 +1,74 @@
+namespace applemaild
+
+test "search words are folded, and a quoted phrase stays one" {
+    assert search_words("Hello  WÖRLD") == ["hello", "world"]
+    assert search_words("\"Két szó\" foo*") == ["ket szo", "foo*"]
+    assert search_words("a-b, c.d") == ["a", "b", "c", "d"]
+    assert search_words("* \"\" ") == []
+    assert search_words("") == []
+}
+
+test "the full-text expression quotes every word, so nothing typed is an operator" {
+    assert fts_expression(["a", "b*"], "all") == "\"a\" \"b\"*"
+    assert fts_expression(["near", "or"], "all") == "\"near\" \"or\""
+    assert fts_expression(["ket szo"], "body") == "body : (\"ket szo\")"
+    assert fts_expression([], "all") == ""
+}
+
+test "a snippet is one line around the word, found without regard to accents" {
+    let text = "First line of the message.\nThe SZÁMLA is attached,\nplease pay it by Friday.\n"
+    let s = snippet(text, ["szamla"])
+    assert s.contains("SZÁMLA")
+    assert !s.contains("\n")
+    assert snippet(text, ["nothere"]) == ""
+    assert snippet("", ["a"]) == ""
+}
+
+test "a snippet of a long text is short and marks where it was cut" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..400 { b.push_str("filler words go here ") }
+    b.push_str("the needle is here ")
+    for _ in 0..400 { b.push_str("more filler after it ") }
+    let s = snippet(std.bytes.Bytes.into_str_lossy(move b), ["needle"])
+    assert s.contains("needle")
+    assert s.len() < 400
+    assert s.starts_with("…")
+    assert s.ends_with("…")
+}
+
+test "a day is read as its first second, and seconds as they are" {
+    assert moment("since=2026-12-29", "since", 0) == 1798502400
+    assert moment("since=2024-02-29", "since", 0) == 1709164800
+    assert moment("since=1970-01-01", "since", 5) == 0
+    assert moment("since=1798502400", "since", 0) == 1798502400
+    assert moment("since=2026-13-01", "since", 7) == 7
+    assert moment("since=soon", "since", 7) == 7
+    assert moment("x=1", "since", 7) == 7
+}
+
+test "a switch in the query is on unless it says 0 or false" {
+    assert is_on("unread=1", "unread")
+    assert is_on("unread=true", "unread")
+    assert is_on("unread", "unread")
+    assert !is_on("unread=0", "unread")
+    assert !is_on("unread=false", "unread")
+    assert !is_on("flagged=1", "unread")
+}
+
+test "tool arguments become the query a REST client would send" {
+    let q = std.bytes.Bytes.new()
+    let args = std.json.Cursor.new("{\"q\":\"számla & co\",\"limit\":5,\"unread\":true,\"skip\":null,\"deep\":{\"a\":1}}")
+    arguments_as_query(args, mut q)?
+    assert (query_value(q.view_of(), "q") ?? "") == "számla & co"
+    assert (query_value(q.view_of(), "limit") ?? "") == "5"
+    assert is_on(q.view_of(), "unread")
+    assert query_value(q.view_of(), "skip") is .None
+    assert query_value(q.view_of(), "deep") is .None
+}
+
+test "a file name is made safe for a path" {
+    assert safe_name("report.pdf") == "report.pdf"
+    assert safe_name("a/b:c") == "a_b_c"
+    assert safe_name(".hidden") == "file.hidden"
+    assert safe_name("") == "file"
+}

@@ -1,0 +1,240 @@
+{"id": "q001", "type": "exact", "lang": "en", "q": "boarding pass porto", "relevant": ["m107"], "split": "test", "note": "check-in mail for the Porto flight"}
+{"id": "q002", "type": "exact", "lang": "en", "q": "hiking boots tarn mid", "relevant": ["m153", "m159"], "split": "test", "note": "order of the boots, and their return"}
+{"id": "q003", "type": "exact", "lang": "en", "q": "unique index lock", "relevant": ["m127"], "split": "dev", "note": "Samir names the unique index as the cure"}
+{"id": "q004", "type": "exact", "lang": "en", "q": "roaming threshold", "relevant": ["m023"], "split": "test", "note": "the setting that fixed the scanners"}
+{"id": "q005", "type": "exact", "lang": "en", "q": "penetration test offer", "relevant": ["m198"], "split": "test", "note": "the offer, not the later report"}
+{"id": "q006", "type": "exact", "lang": "en", "q": "book club salt roads", "relevant": ["m170"], "split": "dev", "note": "vote for the next book"}
+{"id": "q007", "type": "exact", "lang": "en", "q": "incident report 17 november", "relevant": ["m173"], "split": "dev", "note": "the outage report"}
+{"id": "q008", "type": "exact", "lang": "en", "q": "washing machine serial number", "relevant": ["m054"], "split": "test", "note": "registration with the serial number, not the repair visit"}
+{"id": "q009", "type": "exact", "lang": "en", "q": "kidney diet", "relevant": ["m131"], "split": "dev", "note": "the vet's advice for the cat"}
+{"id": "q010", "type": "exact", "lang": "en", "q": "remittance advice bh-2025-05", "relevant": ["m116"], "split": "test", "note": "the May payment, not April"}
+{"id": "q011", "type": "exact", "lang": "en", "q": "yellow booklet", "relevant": ["m148"], "split": "dev", "note": "travel clinic asks to bring it"}
+{"id": "q012", "type": "exact", "lang": "en", "q": "storage plan receipt february 2026", "relevant": ["m206"], "split": "dev", "note": "the February receipt, not January"}
+{"id": "q013", "type": "exact", "lang": "de", "q": "umwälzpumpe", "relevant": ["m010"], "split": "test", "note": "the pump that gets replaced"}
+{"id": "q014", "type": "exact", "lang": "de", "q": "winterreifen termin", "relevant": ["m157"], "split": "test", "note": "tyre change offer"}
+{"id": "q015", "type": "exact", "lang": "de", "q": "betriebskostenabrechnung 2023", "relevant": ["m043"], "split": "dev", "note": "year 2023, not 2024"}
+{"id": "q016", "type": "exact", "lang": "de", "q": "rechnung februar 2026", "relevant": ["m207"], "split": "dev", "note": "the February bill, not January or March"}
+{"id": "q017", "type": "exact", "lang": "de", "q": "zwiebelkuchen rezept", "relevant": ["m150"], "split": "test", "note": "the recipe"}
+{"id": "q018", "type": "exact", "lang": "de", "q": "kopfläuse", "relevant": ["m169"], "split": "test", "note": "letter from school"}
+{"id": "q019", "type": "exact", "lang": "de", "q": "protokoll kick-off", "relevant": ["m008"], "split": "dev", "note": "minutes of the kick-off"}
+{"id": "q020", "type": "exact", "lang": "de", "q": "innenmeniskus riss", "relevant": ["m161"], "split": "dev", "note": "MRI result"}
+{"id": "q021", "type": "exact", "lang": "hu", "q": "közgyűlés napirend", "relevant": ["m160"], "split": "dev", "note": "invitation with the agenda"}
+{"id": "q022", "type": "exact", "lang": "hu", "q": "adásvételi szerződés", "relevant": ["m002"], "split": "test", "note": "the signed contract for the car"}
+{"id": "q023", "type": "exact", "lang": "hu", "q": "csöpög a bojler", "relevant": ["m073"], "split": "dev", "note": "the tenant reports the boiler"}
+{"id": "q024", "type": "exact", "lang": "hu", "q": "lakáshitel kamata", "relevant": ["m047"], "split": "test", "note": "the new interest rate"}
+{"id": "q025", "type": "sender", "lang": "en", "q": "diego reminders late", "relevant": ["m102"], "split": "test", "note": "Diego's bug report"}
+{"id": "q026", "type": "sender", "lang": "en", "q": "pieter rotterdam visit", "relevant": ["m046"], "split": "test", "note": "Pieter on the day at the warehouse"}
+{"id": "q027", "type": "sender", "lang": "en", "q": "tom cabin", "relevant": ["m072", "m074"], "split": "test", "note": "both mails of Tom on the cabin"}
+{"id": "q028", "type": "sender", "lang": "en", "q": "eleanor drill", "relevant": ["m130"], "split": "dev", "note": "name stands only in From, she signs with E."}
+{"id": "q029", "type": "sender", "lang": "en", "q": "mei export letter", "relevant": ["m234"], "split": "dev", "note": "Mei on the exported letter"}
+{"id": "q030", "type": "sender", "lang": "en", "q": "priya new address", "relevant": ["m014"], "split": "test", "note": "Priya after the move to Toronto"}
+{"id": "q031", "type": "sender", "lang": "en", "q": "ruben pentest report", "relevant": ["m220"], "split": "test", "note": "the report, not the offer"}
+{"id": "q032", "type": "sender", "lang": "en", "q": "hannah expenses", "relevant": ["m122", "m162"], "split": "dev", "note": "the rules, and the report she sent back"}
+{"id": "q033", "type": "sender", "lang": "en", "q": "keywarden password reset", "relevant": ["m135"], "split": "dev", "note": "the reset mail, not the sign-in alert"}
+{"id": "q034", "type": "sender", "lang": "en", "q": "casa melro key code", "relevant": ["m099"], "split": "test", "note": "only this one holds the code"}
+{"id": "q035", "type": "sender", "lang": "en", "q": "abeba cat", "relevant": ["m231", "m104"], "split": "dev", "note": "both mails of Abeba are about the cat"}
+{"id": "q036", "type": "sender", "lang": "en", "q": "callum python job", "relevant": ["m257"], "split": "dev", "note": "the recruiter's offer"}
+{"id": "q037", "type": "sender", "lang": "de", "q": "petzold mieterhöhung", "relevant": ["m059"], "split": "dev", "note": "the landlady raises the rent"}
+{"id": "q038", "type": "sender", "lang": "de", "q": "kowalke schlüssel", "relevant": ["m128"], "split": "test", "note": "the caretaker found keys"}
+{"id": "q039", "type": "sender", "lang": "de", "q": "krahl bescheid", "relevant": ["m133"], "split": "test", "note": "the assessment from the tax adviser"}
+{"id": "q040", "type": "sender", "lang": "de", "q": "jonas urlaub", "relevant": ["m036"], "split": "test", "note": "Jonas is away"}
+{"id": "q041", "type": "sender", "lang": "de", "q": "lukas umzug", "relevant": ["m041"], "split": "dev", "note": "Lukas needs helpers for the move"}
+{"id": "q042", "type": "sender", "lang": "de", "q": "florian schulung", "relevant": ["m085"], "split": "dev", "note": "reminder of the training"}
+{"id": "q043", "type": "sender", "lang": "de", "q": "enertal zählerstand", "relevant": ["m065"], "split": "test", "note": "the meter reading"}
+{"id": "q044", "type": "sender", "lang": "de", "q": "dr nolte vitamin", "relevant": ["m235"], "split": "dev", "note": "lab values"}
+{"id": "q045", "type": "sender", "lang": "hu", "q": "márk polc", "relevant": ["m100"], "split": "dev", "note": "the finished shelf, not the mail on quitting that jokes about one"}
+{"id": "q046", "type": "sender", "lang": "hu", "q": "dóra ház", "relevant": ["m145", "m164"], "split": "test", "note": "the loan for the house and the signing"}
+{"id": "q047", "type": "sender", "lang": "hu", "q": "katalin szja", "relevant": ["m105", "m110"], "split": "test", "note": "both mails of the accountant on the return"}
+{"id": "q048", "type": "sender", "lang": "hu", "q": "réka kaució", "relevant": ["m217"], "split": "dev", "note": "the tenant asks about the deposit"}
+{"id": "q049", "type": "part", "lang": "en", "q": "7qx", "relevant": ["m081", "m098"], "split": "dev", "note": "middle of booking code K7QXPL"}
+{"id": "q050", "type": "part", "lang": "en", "q": "hrtn", "relevant": ["m049"], "split": "test", "note": "end of booking code W2HRTN"}
+{"id": "q051", "type": "part", "lang": "en", "q": "7712", "relevant": ["m153", "m159"], "split": "test", "note": "start of order number 771204"}
+{"id": "q052", "type": "part", "lang": "en", "q": "svm207", "relevant": ["m037", "m038"], "split": "test", "note": "middle of BRSVM20771"}
+{"id": "q053", "type": "part", "lang": "en", "q": "5582", "relevant": ["m003", "m004", "m005"], "split": "dev", "note": "start of rental number 5582016"}
+{"id": "q054", "type": "part", "lang": "en", "q": "3390", "relevant": ["m177"], "split": "dev", "note": "start of order number 3390281"}
+{"id": "q055", "type": "part", "lang": "en", "q": "vanda", "relevant": ["m237", "m239"], "split": "test", "note": "start of the surname Vandamme"}
+{"id": "q056", "type": "part", "lang": "en", "q": "1187", "relevant": ["m061"], "split": "dev", "note": "start of certificate number 11873"}
+{"id": "q057", "type": "part", "lang": "de", "q": "haftpflicht nachweis", "relevant": ["m103"], "split": "test", "note": "only Haftpflichtversicherungsnachweis is written"}
+{"id": "q058", "type": "part", "lang": "de", "q": "diebstahl", "relevant": ["m078", "m088"], "split": "dev", "note": "end of Fahrraddiebstahl, and the payment for it"}
+{"id": "q059", "type": "part", "lang": "de", "q": "abstellung", "relevant": ["m090"], "split": "test", "note": "end of Wasserabstellung"}
+{"id": "q060", "type": "part", "lang": "de", "q": "betreuung ferien", "relevant": ["m221"], "split": "test", "note": "Ferienbetreuung"}
+{"id": "q061", "type": "part", "lang": "de", "q": "voranschlag", "relevant": ["m147"], "split": "dev", "note": "end of Kostenvoranschlag"}
+{"id": "q062", "type": "part", "lang": "de", "q": "geschwindigkeit", "relevant": ["m123"], "split": "dev", "note": "end of Höchstgeschwindigkeit"}
+{"id": "q063", "type": "part", "lang": "de", "q": "techniker einsatz", "relevant": ["m207"], "split": "dev", "note": "Technikereinsatz on the February bill"}
+{"id": "q064", "type": "part", "lang": "de", "q": "weihnacht feier", "relevant": ["m060"], "split": "dev", "note": "Weihnachtsfeier"}
+{"id": "q065", "type": "part", "lang": "de", "q": "säumnis", "relevant": ["m142"], "split": "test", "note": "start of Säumniszuschläge"}
+{"id": "q066", "type": "part", "lang": "de", "q": "6601", "relevant": ["m053"], "split": "test", "note": "start of claim number 660193"}
+{"id": "q067", "type": "part", "lang": "hu", "q": "törlesztő részlet", "relevant": ["m047"], "split": "test", "note": "havi törlesztőrészlet"}
+{"id": "q068", "type": "part", "lang": "hu", "q": "7q4", "relevant": ["m064"], "split": "test", "note": "middle of ticket code SJ7Q4M"}
+{"id": "q069", "type": "part", "lang": "hu", "q": "3188", "relevant": ["m101"], "split": "test", "note": "start of parcel number 318802"}
+{"id": "q070", "type": "part", "lang": "hu", "q": "könyves polc", "relevant": ["m100"], "split": "dev", "note": "könyvespolcod"}
+{"id": "q071", "type": "part", "lang": "hu", "q": "szürke hályog", "relevant": ["m079"], "split": "dev", "note": "szürkehályog"}
+{"id": "q072", "type": "part", "lang": "hu", "q": "kerékpár tároló", "relevant": ["m160"], "split": "dev", "note": "Kerékpártároló on the agenda"}
+{"id": "q073", "type": "form", "lang": "en", "q": "calf strains", "relevant": ["m228"], "split": "test", "note": "calf strain"}
+{"id": "q074", "type": "form", "lang": "en", "q": "portuguese lessons", "relevant": ["m075", "m091"], "split": "test", "note": "the course, and its cancelled lesson"}
+{"id": "q075", "type": "form", "lang": "en", "q": "bumper scratches", "relevant": ["m004", "m005"], "split": "dev", "note": "bumper scratch"}
+{"id": "q076", "type": "form", "lang": "en", "q": "leaking valve", "relevant": ["m044"], "split": "test", "note": "the valve can leak"}
+{"id": "q077", "type": "form", "lang": "en", "q": "migration waiting for lock", "relevant": ["m173"], "split": "dev", "note": "it waits for a lock"}
+{"id": "q078", "type": "form", "lang": "en", "q": "erasing patient data", "relevant": ["m249"], "split": "dev", "note": "asked to erase all her data"}
+{"id": "q079", "type": "form", "lang": "en", "q": "crash empty file csvfold", "relevant": ["m077"], "split": "dev", "note": "crashes on empty files"}
+{"id": "q080", "type": "form", "lang": "en", "q": "interviewing candidates backend", "relevant": ["m237"], "split": "test", "note": "candidate, can you interview"}
+{"id": "q081", "type": "form", "lang": "de", "q": "gestohlenes fahrrad", "relevant": ["m078", "m088"], "split": "dev", "note": "das gestohlene Trekkingrad, Fahrraddiebstahl"}
+{"id": "q082", "type": "form", "lang": "de", "q": "schluesselbund", "relevant": ["m128"], "split": "test", "note": "ue for ü"}
+{"id": "q083", "type": "form", "lang": "de", "q": "kuendigung mobilfunkvertrag", "relevant": ["m115"], "split": "test", "note": "ue for ü"}
+{"id": "q084", "type": "form", "lang": "de", "q": "heizkoerper entlueften", "relevant": ["m010", "m051"], "split": "test", "note": "oe and ue; both speak of bleeding radiators"}
+{"id": "q085", "type": "form", "lang": "de", "q": "weisser spargel flammkuchen", "relevant": ["m233"], "split": "dev", "note": "ss for ß, other ending"}
+{"id": "q086", "type": "form", "lang": "de", "q": "negativer bestand inventur", "relevant": ["m071"], "split": "test", "note": "negative Bestände"}
+{"id": "q087", "type": "form", "lang": "de", "q": "überfällige medien bibliothek", "relevant": ["m172"], "split": "dev", "note": "other ending"}
+{"id": "q088", "type": "form", "lang": "de", "q": "gesundheitskarten passbilder", "relevant": ["m020"], "split": "dev", "note": "plurals"}
+{"id": "q089", "type": "form", "lang": "hu", "q": "szemuvegem elkeszult", "relevant": ["m042"], "split": "dev", "note": "no accents, other suffix"}
+{"id": "q090", "type": "form", "lang": "hu", "q": "barack lekvárok", "relevant": ["m039"], "split": "test", "note": "lekvárt"}
+{"id": "q091", "type": "form", "lang": "hu", "q": "elado kombi", "relevant": ["m001"], "split": "test", "note": "no accent"}
+{"id": "q092", "type": "form", "lang": "hu", "q": "lift javitas", "relevant": ["m214"], "split": "test", "note": "no accent"}
+{"id": "q093", "type": "form", "lang": "hu", "q": "veszettség elleni oltások", "relevant": ["m250"], "split": "test", "note": "oltást"}
+{"id": "q094", "type": "form", "lang": "hu", "q": "beazasi kar bejelentes", "relevant": ["m129"], "split": "dev", "note": "no accents, compound split"}
+{"id": "q095", "type": "form", "lang": "hu", "q": "erettsegi talalkozo", "relevant": ["m201"], "split": "dev", "note": "no accents"}
+{"id": "q096", "type": "form", "lang": "hu", "q": "klímák felszerelése", "relevant": ["m240"], "split": "dev", "note": "other suffixes"}
+{"id": "q097", "type": "typo", "lang": "en", "q": "porto schedle change", "relevant": ["m098"], "split": "dev", "note": "schedule"}
+{"id": "q098", "type": "typo", "lang": "en", "q": "suitcse delivered", "relevant": ["m038"], "split": "test", "note": "suitcase; the found one, not the report"}
+{"id": "q099", "type": "typo", "lang": "en", "q": "non-discolsure agreement", "relevant": ["m084"], "split": "test", "note": "disclosure"}
+{"id": "q100", "type": "typo", "lang": "en", "q": "domain expries", "relevant": ["m124"], "split": "test", "note": "expires"}
+{"id": "q101", "type": "typo", "lang": "en", "q": "touring bkie availabel", "relevant": ["m117"], "split": "dev", "note": "bike, available"}
+{"id": "q102", "type": "typo", "lang": "en", "q": "paper lantrens postponed", "relevant": ["m208"], "split": "dev", "note": "lanterns; the new date, not the tickets"}
+{"id": "q103", "type": "typo", "lang": "en", "q": "half marahton start number", "relevant": ["m210"], "split": "dev", "note": "marathon"}
+{"id": "q104", "type": "typo", "lang": "en", "q": "velmora compenstaion", "relevant": ["m063"], "split": "test", "note": "compensation"}
+{"id": "q105", "type": "typo", "lang": "en", "q": "acces points hall 3", "relevant": ["m022"], "split": "test", "note": "access"}
+{"id": "q106", "type": "typo", "lang": "en", "q": "photo calender", "relevant": ["m185"], "split": "dev", "note": "calendar"}
+{"id": "q107", "type": "typo", "lang": "en", "q": "stnading desk motor", "relevant": ["m119"], "split": "test", "note": "standing"}
+{"id": "q108", "type": "typo", "lang": "en", "q": "minibsu church", "relevant": ["m030"], "split": "dev", "note": "minibus"}
+{"id": "q109", "type": "typo", "lang": "de", "q": "wasserabstelung märz", "relevant": ["m090"], "split": "test", "note": "Wasserabstellung"}
+{"id": "q110", "type": "typo", "lang": "de", "q": "schimel schlafzimmer", "relevant": ["m180"], "split": "test", "note": "Schimmel"}
+{"id": "q111", "type": "typo", "lang": "de", "q": "kostenvoranschalg", "relevant": ["m147"], "split": "dev", "note": "Kostenvoranschlag"}
+{"id": "q112", "type": "typo", "lang": "de", "q": "elternzeti", "relevant": ["m111"], "split": "test", "note": "Elternzeit"}
+{"id": "q113", "type": "typo", "lang": "de", "q": "zusatzbietrag krankenkasse", "relevant": ["m167"], "split": "test", "note": "Zusatzbeitrag"}
+{"id": "q114", "type": "typo", "lang": "de", "q": "glasfaserkable durchtrennt", "relevant": ["m212"], "split": "dev", "note": "Glasfaserkabel"}
+{"id": "q115", "type": "typo", "lang": "de", "q": "weihnachtsfeeir kegeln", "relevant": ["m060"], "split": "dev", "note": "Weihnachtsfeier"}
+{"id": "q116", "type": "typo", "lang": "de", "q": "lasttets ergebnis", "relevant": ["m019"], "split": "dev", "note": "Lasttest"}
+{"id": "q117", "type": "typo", "lang": "hu", "q": "szürkehájog", "relevant": ["m079"], "split": "dev", "note": "szürkehályog"}
+{"id": "q118", "type": "typo", "lang": "hu", "q": "decemberi számlakivonta", "relevant": ["m193"], "split": "test", "note": "számlakivonata; December, not January"}
+{"id": "q119", "type": "typo", "lang": "hu", "q": "vendégház foglalsá", "relevant": ["m236"], "split": "dev", "note": "foglalás"}
+{"id": "q120", "type": "typo", "lang": "hu", "q": "könyvelő bevalás", "relevant": ["m105", "m110"], "split": "test", "note": "bevallás"}
+{"id": "q121", "type": "synonym", "lang": "en", "q": "dentist bill", "relevant": ["m029"], "split": "dev", "note": "invoice of the dental practice"}
+{"id": "q122", "type": "synonym", "lang": "en", "q": "lost luggage", "relevant": ["m037", "m038"], "split": "test", "note": "delayed baggage report, and its end"}
+{"id": "q123", "type": "synonym", "lang": "en", "q": "newborn daughter", "relevant": ["m224"], "split": "test", "note": "Anika was born"}
+{"id": "q124", "type": "synonym", "lang": "en", "q": "applicant for developer job", "relevant": ["m237"], "split": "test", "note": "candidate for the backend role"}
+{"id": "q125", "type": "synonym", "lang": "en", "q": "shoes reimbursement", "relevant": ["m159"], "split": "test", "note": "price of the boots goes back to the card"}
+{"id": "q126", "type": "synonym", "lang": "en", "q": "fee increase online drive", "relevant": ["m213"], "split": "test", "note": "the storage plan costs more"}
+{"id": "q127", "type": "synonym", "lang": "en", "q": "hackers stole logins", "relevant": ["m056"], "split": "test", "note": "unauthorised access to the customer database"}
+{"id": "q128", "type": "synonym", "lang": "en", "q": "electricity blackout servers", "relevant": ["m192"], "split": "dev", "note": "power failure in the data centre"}
+{"id": "q129", "type": "synonym", "lang": "en", "q": "colleague resigns", "relevant": ["m259"], "split": "dev", "note": "Samir moves on"}
+{"id": "q130", "type": "synonym", "lang": "en", "q": "immunisation india", "relevant": ["m148"], "split": "dev", "note": "jabs before the trip to Kerala"}
+{"id": "q131", "type": "synonym", "lang": "en", "q": "pet minder", "relevant": ["m104"], "split": "dev", "note": "Abeba looks after the cat"}
+{"id": "q132", "type": "synonym", "lang": "en", "q": "friend property purchase", "relevant": ["m238"], "split": "dev", "note": "Tom's house is theirs"}
+{"id": "q133", "type": "synonym", "lang": "de", "q": "wohnung wird teurer", "relevant": ["m059"], "split": "dev", "note": "higher rent"}
+{"id": "q134", "type": "synonym", "lang": "de", "q": "strafzettel zu schnell gefahren", "relevant": ["m123"], "split": "dev", "note": "Verwarngeld for speeding"}
+{"id": "q135", "type": "synonym", "lang": "de", "q": "kernspintomographie ergebnis", "relevant": ["m161"], "split": "dev", "note": "Befund MRT"}
+{"id": "q136", "type": "synonym", "lang": "de", "q": "couch kommt später", "relevant": ["m241"], "split": "test", "note": "the delivery of the sofa moves"}
+{"id": "q137", "type": "synonym", "lang": "de", "q": "schwangere kollegin", "relevant": ["m111"], "split": "test", "note": "Ayşe expects a child"}
+{"id": "q138", "type": "synonym", "lang": "de", "q": "wlan ausfall", "relevant": ["m212"], "split": "dev", "note": "the cut cable"}
+{"id": "q139", "type": "synonym", "lang": "de", "q": "entschädigung eisenbahn", "relevant": ["m053"], "split": "test", "note": "half of the fare back for the late train"}
+{"id": "q140", "type": "synonym", "lang": "de", "q": "runder geburtstag freundin", "relevant": ["m230"], "split": "test", "note": "Nina turns 40"}
+{"id": "q141", "type": "synonym", "lang": "hu", "q": "barátom lagzija", "relevant": ["m222"], "split": "dev", "note": "Peti gets married in September"}
+{"id": "q142", "type": "synonym", "lang": "hu", "q": "barát kilépett a munkahelyéről", "relevant": ["m012"], "split": "test", "note": "Márk quit"}
+{"id": "q143", "type": "synonym", "lang": "hu", "q": "pénzt kér ingatlanra", "relevant": ["m145"], "split": "test", "note": "Dóra asks for a loan for the house"}
+{"id": "q144", "type": "synonym", "lang": "hu", "q": "apám belépési problémája", "relevant": ["m242"], "split": "dev", "note": "father cannot log in"}
+{"id": "q145", "type": "meaning", "lang": "en", "q": "the time my flight got moved", "relevant": ["m098", "m057"], "split": "dev", "note": "new departure time; and the cancelled flight with a new one a day later"}
+{"id": "q146", "type": "meaning", "lang": "en", "q": "who wanted to buy my bike", "relevant": ["m117", "m118"], "split": "dev", "note": "two people answered the ad for the bike"}
+{"id": "q147", "type": "meaning", "lang": "en", "q": "scam pretending to be my bank", "relevant": ["m086"], "split": "dev", "note": "the phishing mail"}
+{"id": "q148", "type": "meaning", "lang": "en", "q": "someone used my card in a shop abroad", "relevant": ["m035"], "split": "test", "note": "the suspicious payment in Bristol"}
+{"id": "q149", "type": "meaning", "lang": "en", "q": "race i could not run", "relevant": ["m228"], "split": "test", "note": "the injury before the half marathon"}
+{"id": "q150", "type": "meaning", "lang": "en", "q": "friends became parents in canada", "relevant": ["m224"], "split": "test", "note": "Priya's baby"}
+{"id": "q151", "type": "meaning", "lang": "en", "q": "why the app was offline for an hour", "relevant": ["m173"], "split": "dev", "note": "the incident report explains it"}
+{"id": "q152", "type": "meaning", "lang": "en", "q": "critical hole the security testers discovered", "relevant": ["m220"], "split": "test", "note": "the high finding"}
+{"id": "q153", "type": "meaning", "lang": "en", "q": "boss said no to extra infrastructure", "relevant": ["m246"], "split": "test", "note": "Samir declines the broker"}
+{"id": "q154", "type": "meaning", "lang": "en", "q": "they bought an old ruin", "relevant": ["m238"], "split": "dev", "note": "Tom and the wreck"}
+{"id": "q155", "type": "meaning", "lang": "en", "q": "gardening tips for spring", "relevant": ["m219", "m097"], "split": "test", "note": "what to sow in March, and the Hungarian April letter"}
+{"id": "q156", "type": "meaning", "lang": "en", "q": "proof that the car damage was not mine", "relevant": ["m005"], "split": "dev", "note": "the pictures closed the case"}
+{"id": "q157", "type": "meaning", "lang": "de", "q": "chef will mich nur noch selten beschäftigen", "relevant": ["m176"], "split": "test", "note": "only four days a month from 2026"}
+{"id": "q158", "type": "meaning", "lang": "de", "q": "fundsachen nach dem lesekreis", "relevant": ["m183"], "split": "test", "note": "scarf and glasses left at Nina's after the book club"}
+{"id": "q159", "type": "meaning", "lang": "de", "q": "jemand im haus hat mein päckchen angenommen", "relevant": ["m182"], "split": "test", "note": "left with Tesfaye on the 3rd floor"}
+{"id": "q160", "type": "meaning", "lang": "de", "q": "päckchen im laden abholen", "relevant": ["m187"], "split": "dev", "note": "waits in the kiosk"}
+{"id": "q161", "type": "meaning", "lang": "de", "q": "was das kind zum ausflug mitnehmen soll", "relevant": ["m113"], "split": "dev", "note": "the list for the Wandertag"}
+{"id": "q162", "type": "meaning", "lang": "de", "q": "alte handynummer behalten", "relevant": ["m115"], "split": "test", "note": "the number can be taken along"}
+{"id": "q163", "type": "meaning", "lang": "de", "q": "wie viel gab es für das geklaute rad", "relevant": ["m088"], "split": "dev", "note": "1.120 Euro; the first mail names no sum"}
+{"id": "q164", "type": "meaning", "lang": "de", "q": "fliegende roboter im lager", "relevant": ["m215"], "split": "dev", "note": "drones count the shelves"}
+{"id": "q165", "type": "meaning", "lang": "hu", "q": "meglepetés buli a nagyinak", "relevant": ["m260"], "split": "test", "note": "90th birthday, she must not know"}
+{"id": "q166", "type": "meaning", "lang": "hu", "q": "beteg lett a gyerek az ünnepek alatt", "relevant": ["m190"], "split": "test", "note": "Lili's strep result on 27 December"}
+{"id": "q167", "type": "meaning", "lang": "hu", "q": "új munka miatt elmegy a bérlő", "relevant": ["m217"], "split": "dev", "note": "Réka gives notice"}
+{"id": "q168", "type": "meaning", "lang": "hu", "q": "honnan származik a családunk", "relevant": ["m069"], "split": "dev", "note": "the family tree"}
+{"id": "q169", "type": "cross", "lang": "en", "q": "speeding ticket", "relevant": ["m123"], "split": "dev", "note": "Bußgeldverfahren"}
+{"id": "q170", "type": "cross", "lang": "en", "q": "mold in the bedroom", "relevant": ["m180"], "split": "test", "note": "Schimmel im Schlafzimmer"}
+{"id": "q171", "type": "cross", "lang": "en", "q": "heating repair appointment", "relevant": ["m010"], "split": "test", "note": "the fitter comes on Friday"}
+{"id": "q172", "type": "cross", "lang": "en", "q": "tax refund", "relevant": ["m133"], "split": "test", "note": "1.846 Euro back"}
+{"id": "q173", "type": "cross", "lang": "en", "q": "high school reunion", "relevant": ["m201"], "split": "dev", "note": "érettségi találkozó"}
+{"id": "q174", "type": "cross", "lang": "en", "q": "dad eye surgery", "relevant": ["m079", "m089"], "split": "dev", "note": "before and after the operation"}
+{"id": "q175", "type": "cross", "lang": "en", "q": "water leak insurance claim", "relevant": ["m129"], "split": "dev", "note": "beázás, kárbejelentés"}
+{"id": "q176", "type": "cross", "lang": "en", "q": "mortgage interest rate", "relevant": ["m047"], "split": "test", "note": "lakáshitel kamata"}
+{"id": "q177", "type": "cross", "lang": "en", "q": "head lice", "relevant": ["m169"], "split": "test", "note": "Kopfläuse"}
+{"id": "q178", "type": "cross", "lang": "en", "q": "train strike", "relevant": ["m015"], "split": "dev", "note": "Streik am Donnerstag"}
+{"id": "q179", "type": "cross", "lang": "en", "q": "electricity price increase", "relevant": ["m165"], "split": "test", "note": "Arbeitspreis goes up"}
+{"id": "q180", "type": "cross", "lang": "en", "q": "air conditioning quote", "relevant": ["m240"], "split": "dev", "note": "árajánlat klíma"}
+{"id": "q181", "type": "cross", "lang": "de", "q": "hochzeitseinladung", "relevant": ["m011", "m222"], "split": "dev", "note": "two invitations, English and Hungarian"}
+{"id": "q182", "type": "cross", "lang": "de", "q": "waschmaschine reparatur", "relevant": ["m248"], "split": "test", "note": "the engineer's visit, not the registration"}
+{"id": "q183", "type": "cross", "lang": "de", "q": "koffer verloren", "relevant": ["m037", "m038"], "split": "test", "note": "delayed baggage"}
+{"id": "q184", "type": "cross", "lang": "de", "q": "impfung vor der reise", "relevant": ["m148"], "split": "dev", "note": "travel clinic"}
+{"id": "q185", "type": "cross", "lang": "de", "q": "kündigung fitnessstudio", "relevant": ["m013"], "split": "dev", "note": "membership ends"}
+{"id": "q186", "type": "cross", "lang": "de", "q": "klavierunterricht", "relevant": ["m252"], "split": "test", "note": "Lili's lessons"}
+{"id": "q187", "type": "cross", "lang": "de", "q": "katze füttern", "relevant": ["m104"], "split": "dev", "note": "Abeba feeds Mokka"}
+{"id": "q188", "type": "cross", "lang": "de", "q": "kaputter aufzug", "relevant": ["m214"], "split": "test", "note": "nem működik a lift"}
+{"id": "q189", "type": "cross", "lang": "hu", "q": "lakbéremelés", "relevant": ["m059"], "split": "dev", "note": "Anpassung der Miete"}
+{"id": "q190", "type": "cross", "lang": "hu", "q": "mosógép garancia", "relevant": ["m054", "m248"], "split": "test", "note": "registration with the end of the guarantee, and the repair under it"}
+{"id": "q191", "type": "cross", "lang": "hu", "q": "elhalasztott koncert", "relevant": ["m208"], "split": "dev", "note": "postponed to 3 June"}
+{"id": "q192", "type": "cross", "lang": "hu", "q": "késik a kanapé", "relevant": ["m241"], "split": "test", "note": "Liefertermin verschiebt sich"}
+{"id": "q193", "type": "file", "lang": "en", "q": "roadmap xlsx", "relevant": ["m158"], "split": "dev", "note": "Roadmap_2026_v1.xlsx"}
+{"id": "q194", "type": "file", "lang": "en", "q": "rental car voucher pdf", "relevant": ["m003"], "split": "dev", "note": "voucher_AL-5582016.pdf"}
+{"id": "q195", "type": "file", "lang": "en", "q": "cv ilse", "relevant": ["m237"], "split": "test", "note": "CV_Ilse_Vandamme.pdf"}
+{"id": "q196", "type": "file", "lang": "en", "q": "invoice pdf dublin hotel", "relevant": ["m058"], "split": "test", "note": "HG_folio_30418.pdf"}
+{"id": "q197", "type": "file", "lang": "en", "q": "mutual nda pdf", "relevant": ["m084"], "split": "test", "note": "Mutual_NDA_Ovelia.pdf"}
+{"id": "q198", "type": "file", "lang": "en", "q": "boathouse photos zip", "relevant": ["m040"], "split": "test", "note": "boathouse_best_of.zip"}
+{"id": "q199", "type": "file", "lang": "en", "q": "cloud certificate pdf", "relevant": ["m061"], "split": "dev", "note": "certificate_halmos_CF-11873.pdf"}
+{"id": "q200", "type": "file", "lang": "en", "q": "visa pdf attachment", "relevant": ["m154"], "split": "dev", "note": "ETA_Halmos.pdf"}
+{"id": "q201", "type": "file", "lang": "en", "q": "donation receipt pdf", "relevant": ["m186"], "split": "test", "note": "donation_receipt_2025.pdf"}
+{"id": "q202", "type": "file", "lang": "en", "q": "booking flow fig", "relevant": ["m226"], "split": "test", "note": "booking_flow_v7.fig"}
+{"id": "q203", "type": "file", "lang": "en", "q": "talk recording mp4", "relevant": ["m256"], "split": "dev", "note": "talk_halmos_recording.mp4"}
+{"id": "q204", "type": "file", "lang": "en", "q": "screenshot of broken export", "relevant": ["m234"], "split": "dev", "note": "screenshot-export.png"}
+{"id": "q205", "type": "file", "lang": "de", "q": "bka 2024 pdf", "relevant": ["m138"], "split": "test", "note": "BKA_2024_Kastanienhof12_WE07.pdf"}
+{"id": "q206", "type": "file", "lang": "de", "q": "messfoto", "relevant": ["m123"], "split": "dev", "note": "Messfoto_77180.jpg"}
+{"id": "q207", "type": "file", "lang": "de", "q": "rahmenvertrag pdf", "relevant": ["m006"], "split": "dev", "note": "the contract itself; the later mail holds only the Nachtrag"}
+{"id": "q208", "type": "file", "lang": "de", "q": "anmeldung ferienhort docx", "relevant": ["m221"], "split": "test", "note": "Anmeldung_Ferienhort_2026.docx"}
+{"id": "q209", "type": "file", "lang": "de", "q": "fahrkarte rotterdam", "relevant": ["m048"], "split": "test", "note": "Fahrkarte_Rotterdam_Halmos.pdf"}
+{"id": "q210", "type": "file", "lang": "de", "q": "einkommensteuerbescheid pdf", "relevant": ["m133"], "split": "test", "note": "Einkommensteuerbescheid_2024.pdf"}
+{"id": "q211", "type": "file", "lang": "de", "q": "excel tabelle lasttest", "relevant": ["m019"], "split": "dev", "note": "lasttest_ergebnis_0404.xlsx"}
+{"id": "q212", "type": "file", "lang": "de", "q": "foto vom etikett", "relevant": ["m028"], "split": "dev", "note": "etikett_foto.jpg"}
+{"id": "q213", "type": "file", "lang": "hu", "q": "kivonat 2026 január pdf", "relevant": ["m204"], "split": "test", "note": "kivonat_2026_01.pdf"}
+{"id": "q214", "type": "file", "lang": "hu", "q": "alaprajz", "relevant": ["m245"], "split": "dev", "note": "alaprajz.pdf"}
+{"id": "q215", "type": "file", "lang": "hu", "q": "futás oklevél pdf", "relevant": ["m007"], "split": "test", "note": "oklevel_halmos_bence.pdf"}
+{"id": "q216", "type": "file", "lang": "hu", "q": "költségvetés xlsx", "relevant": ["m160"], "split": "dev", "note": "koltsegvetes_2026.xlsx"}
+{"id": "q217", "type": "mixed", "lang": "en", "q": "find the mail where samir tells us that he leaves and diego becomes the new cto", "relevant": ["m259"], "split": "dev", "note": "personal news of Samir"}
+{"id": "q218", "type": "mixed", "lang": "en", "q": "please look for the message that says what my new day rate at ovelia is from april", "relevant": ["m211"], "split": "dev", "note": "765 from 1 April"}
+{"id": "q219", "type": "mixed", "lang": "en", "q": "which mail had the code for the key box of our place in porto", "relevant": ["m099"], "split": "test", "note": "only the second mail of Casa Melro has the code"}
+{"id": "q220", "type": "mixed", "lang": "en", "q": "can you find where grace told me that the billing export now comes before the waiting list", "relevant": ["m168"], "split": "test", "note": "the board changed the order"}
+{"id": "q221", "type": "mixed", "lang": "en", "q": "search for the email from the lighting shop about sending me a new glass shade", "relevant": ["m199"], "split": "test", "note": "the shade was shattered"}
+{"id": "q222", "type": "mixed", "lang": "en", "q": "what did priya write about staying at her cousin's place in india", "relevant": ["m143"], "split": "dev", "note": "Fort Kochi, 20 to 27 October"}
+{"id": "q223", "type": "mixed", "lang": "en", "q": "the mail where somebody asked if they can use my csv tool in software they sell", "relevant": ["m096"], "split": "test", "note": "the publisher's question"}
+{"id": "q224", "type": "mixed", "lang": "en", "q": "find the emails about two patients who were booked into the same slot at the dental clinic", "relevant": ["m126", "m127"], "split": "dev", "note": "report and cause"}
+{"id": "q225", "type": "mixed", "lang": "en", "q": "when did i have to hand in my hours for december at ovelia", "relevant": ["m188"], "split": "dev", "note": "22 December"}
+{"id": "q226", "type": "mixed", "lang": "en", "q": "i need the mail from the guy who rented our small room and wanted his deposit back", "relevant": ["m045"], "split": "test", "note": "Tomasz after moving out"}
+{"id": "q227", "type": "mixed", "lang": "en", "q": "show me the newsletter issue that explained combining keyword search with embeddings", "relevant": ["m229"], "split": "dev", "note": "issue 114, not 112"}
+{"id": "q228", "type": "mixed", "lang": "en", "q": "where did eleanor write which restaurant we go to for the lunch in december", "relevant": ["m261"], "split": "test", "note": "Copper Ladle, 13 December"}
+{"id": "q229", "type": "mixed", "lang": "de", "q": "finde die mail in der steht warum das neue system in zwickau erst nach ostern startet", "relevant": ["m016"], "split": "dev", "note": "moved to 15 April"}
+{"id": "q230", "type": "mixed", "lang": "de", "q": "such mir bitte die nachricht vom steuerberater welche unterlagen ihm noch fehlen", "relevant": ["m094"], "split": "test", "note": "the list of missing papers"}
+{"id": "q231", "type": "mixed", "lang": "de", "q": "in welcher mail stand der ablauf für den umzug der server am samstag", "relevant": ["m152"], "split": "test", "note": "the plan, not the report afterwards"}
+{"id": "q232", "type": "mixed", "lang": "de", "q": "wo hat der verein geschrieben auf welchem platz der warteliste wir für den garten stehen", "relevant": ["m225"], "split": "dev", "note": "place 3"}
+{"id": "q233", "type": "mixed", "lang": "de", "q": "ich brauche die mail mit der reservierung für das familienzimmer mit halbpension im februar", "relevant": ["m200"], "split": "dev", "note": "Hotel Zirbelhof"}
+{"id": "q234", "type": "mixed", "lang": "de", "q": "welche mail erklärt warum meine rechnung bei tarnwerk erst später bezahlt wird", "relevant": ["m032"], "split": "test", "note": "approval waits for a holiday"}
+{"id": "q235", "type": "mixed", "lang": "de", "q": "zeig mir die nachricht vom möbelhaus dass ich den rest für das sofa noch zahlen muss", "relevant": ["m255"], "split": "test", "note": "the reminder, not the delivery date"}
+{"id": "q236", "type": "mixed", "lang": "de", "q": "wann war nochmal der termin beim bürgeramt und was muss ich da mitbringen", "relevant": ["m247"], "split": "dev", "note": "20 August, 9:36"}
+{"id": "q237", "type": "mixed", "lang": "hu", "q": "keresd meg azt a levelet amiben anya kérdezi hogy ki mikor érkezik karácsonykor", "relevant": ["m178"], "split": "dev", "note": "Christmas planning"}
+{"id": "q238", "type": "mixed", "lang": "hu", "q": "melyik levélben írta márk hogy mikor megyünk a balatonra és mit kell vinni", "relevant": ["m136"], "split": "test", "note": "22 to 25 August, the grill"}
+{"id": "q239", "type": "mixed", "lang": "hu", "q": "hol van az a levél amiben a vonat késéséről és a pótlóbuszról írtak", "relevant": ["m068"], "split": "dev", "note": "track closure on 23 December"}
+{"id": "q240", "type": "mixed", "lang": "hu", "q": "mikor kezdődik a hétvégi magyar iskola és mennyibe kerül egy félév", "relevant": ["m254"], "split": "test", "note": "19 September, 60 euro"}

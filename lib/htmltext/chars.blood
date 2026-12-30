@@ -1,0 +1,105 @@
+namespace htmltext
+
+/// One character read from bytes: its code point and how many bytes it took.
+@derive(Copy)
+priv struct Cp {
+    c: u32,
+    len: u64,
+}
+
+/// How a character outside ASCII is treated in the text.
+@derive(Copy, Eq, Show)
+priv enum Class {
+    Visible,
+    Space,
+    Nbsp,
+    Hidden,
+    Zwj,
+    Zwnj,
+}
+
+priv const REPLACEMENT: u32 = 0xFFFD
+
+/// Reads the character that starts at `d[i]`, where `d[i] >= 0x80`. Bytes that are not
+/// UTF-8 give U+FFFD with a length of 1, so the caller always moves on.
+priv fn decode(d: [u8], i: u64) -> Cp {
+    let n = d.len()
+    let b0 = d[i]
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if i + 1 < n && is_cont(d[i + 1]) {
+            return Cp { c: ((b0 & 0x1F).to_u32() << 6) | (d[i + 1] & 0x3F).to_u32(), len: 2 }
+        }
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+        if i + 2 < n {
+            let b1 = d[i + 1]
+            let b2 = d[i + 2]
+            let overlong = b0 == 0xE0 && b1 < 0xA0
+            let surrogate = b0 == 0xED && b1 >= 0xA0
+            if is_cont(b1) && is_cont(b2) && !overlong && !surrogate {
+                let c = ((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+                return Cp { c, len: 3 }
+            }
+        }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+        if i + 3 < n {
+            let b1 = d[i + 1]
+            let b2 = d[i + 2]
+            let b3 = d[i + 3]
+            let overlong = b0 == 0xF0 && b1 < 0x90
+            let too_big = b0 == 0xF4 && b1 >= 0x90
+            if is_cont(b1) && is_cont(b2) && is_cont(b3) && !overlong && !too_big {
+                let c = ((b0 & 0x07).to_u32() << 18) | ((b1 & 0x3F).to_u32() << 12)
+                    | ((b2 & 0x3F).to_u32() << 6) | (b3 & 0x3F).to_u32()
+                return Cp { c, len: 4 }
+            }
+        }
+    }
+    Cp { c: REPLACEMENT, len: 1 }
+}
+
+priv fn is_cont(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+/// Sorts a character above U+007F. `Hidden` is what newsletters pad their preview line
+/// with, what only steers text direction, and the tag characters that can smuggle text
+/// past a reader: none of it shows, so none of it is kept.
+priv fn class_of(c: u32) -> Class {
+    if c < 0x0300 {
+        if c == 0xA0 { return .Nbsp }
+        if c == 0x85 { return .Space }
+        if c < 0xA0 || c == 0xAD { return .Hidden }
+        return .Visible
+    }
+    if c < 0x2000 {
+        if c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 { return .Hidden }
+        if c == 0x17B4 || c == 0x17B5 || (c >= 0x180B && c <= 0x180E) { return .Hidden }
+        if c == 0x1680 { return .Space }
+        return .Visible
+    }
+    if c < 0x2070 {
+        if c <= 0x200A || c == 0x2028 || c == 0x2029 || c == 0x205F { return .Space }
+        if c == 0x202F { return .Nbsp }
+        if c == 0x200C { return .Zwnj }
+        if c == 0x200D { return .Zwj }
+        if c == 0x200B || c == 0x200E || c == 0x200F { return .Hidden }
+        if c >= 0x202A && c <= 0x202E { return .Hidden }
+        if c >= 0x2060 { return .Hidden }
+        return .Visible
+    }
+    if c == 0x2800 || c == 0x3164 || c == 0xFEFF || c == 0xFFA0 { return .Hidden }
+    if c == 0x3000 { return .Space }
+    if c >= 0xFFF0 && c <= 0xFFFB { return .Hidden }
+    if c >= 0xE0000 && c <= 0xE007F { return .Hidden }
+    .Visible
+}
+
+/// What a joiner may follow. 1: an emoji, which a zero-width joiner ties to the next one.
+/// 2: a letter of a script that shapes its letters with joiners (Arabic, the Indic scripts).
+priv fn joins_after(c: u32) -> u8 {
+    if c >= 0x1F000 && c <= 0x1FAFF { return 1 }
+    if (c >= 0x2190 && c <= 0x27BF) || (c >= 0x2B00 && c <= 0x2BFF) || c == 0xFE0F { return 1 }
+    if (c >= 0x0600 && c <= 0x06FF) || (c >= 0x0900 && c <= 0x0DFF) { return 2 }
+    if (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFC) { return 2 }
+    0
+}

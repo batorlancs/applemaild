@@ -1,0 +1,73 @@
+namespace applemaild
+
+test "percent decoding gives back accented letters and keeps bad escapes" {
+    assert percent_decode("%C3%96sszes%20lev%C3%A9l", false) == "Összes levél"
+    assert percent_decode("a+b", true) == "a b"
+    assert percent_decode("a+b", false) == "a+b"
+    assert percent_decode("100%", false) == "100%"
+    assert percent_decode("%zz", false) == "%zz"
+}
+
+test "a query value is found by its whole name" {
+    assert (query_value("limit=50&q=hello+world", "q") ?? "") == "hello world"
+    assert (query_value("limit=50&q=hello", "limit") ?? "") == "50"
+    assert query_value("limits=50", "limit") is .None
+    assert (query_value("flag&x=1", "flag") ?? "no") == ""
+    assert query_value("", "x") is .None
+}
+
+test "a key survives being written and read" {
+    let out = std.bytes.Bytes.new()
+    push_key(mut out, 81985529216486895)
+    assert (out.to_str() ?? "") == "0123456789abcdef"
+    assert (parse_key("0123456789abcdef") ?? 0) == 81985529216486895
+    assert parse_key("xyz") is .None
+}
+
+test "the hash is fixed, so keys stay the same between runs" {
+    assert hash(0, "a") == hash(0, "a")
+    assert hash(0, "a") != hash(0, "b")
+    assert hash(1, "a") != hash(0, "a")
+}
+
+test "folding takes capitals and accents off, joined or stored apart" {
+    assert fold("Árvíztűrő TÜKÖRFÚRÓGÉP") == "arvizturo tukorfurogep"
+    assert fold("O\u{308}sszes leve\u{301}l") == "osszes level"
+    assert fold("Straße Łódź Čapek") == "strase lodz capek"
+    assert fold("plain 123") == "plain 123"
+    assert fold("日本語 ok") == "日本語 ok"
+}
+
+test "a row's folder is the digits above the thousands, lowest first" {
+    assert digit_dir("/d", 121965) == "/d/1/2/1"
+    assert digit_dir("/d", 48218) == "/d/8/4"
+    assert digit_dir("/d", 965) == "/d"
+    assert digit_dir("/d", 1000) == "/d/1"
+}
+
+test "folder roles are read from names in several languages" {
+    assert role_of("INBOX") == "inbox"
+    assert role_of("Inbox") == "inbox"
+    assert role_of("[Gmail]/All Mail") == "all"
+    assert role_of("[Gmail]/O\u{308}sszes leve\u{301}l") == "all"
+    assert role_of("[Gmail]/Piszkozatok") == "drafts"
+    assert role_of("[Gmail]/Elku\u{308}ldo\u{308}tt levelek") == "sent"
+    assert role_of("[Gmail]/Kuka") == "trash"
+    assert role_of("[Gmail]/Spam") == "junk"
+    assert role_of("Sent Items") == "sent"
+    assert role_of("Deleted Items") == "trash"
+    assert role_of("Junk Email") == "junk"
+    assert role_of("Archive") == "archive"
+    assert role_of("Projects/Alpha") == "other"
+}
+
+test "packed texts are searched as one, and a hit never spans two" {
+    let (blob, ends) = pack(["alpha beta", "", "gamma", "betamax"])
+    assert hits_in(blob, ends, "beta") == [true, false, false, true]
+    assert hits_in(blob, ends, "a") == [true, false, true, true]
+    assert hits_in(blob, ends, "gammab") == [false, false, false, false]
+    assert hits_in(blob, ends, "max") == [false, false, false, true]
+    assert hits_in(blob, ends, "") == [false, false, false, false]
+    let (none, no_ends) = pack([])
+    assert hits_in(none, no_ends, "a") == []
+}

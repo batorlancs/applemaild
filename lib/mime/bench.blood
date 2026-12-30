@@ -1,0 +1,132 @@
+namespace mime.bench
+
+// `blood bench` in this folder. Each benchmark builds an invented message once and then
+// measures one call on it per step. The size of each message is in its name, so a time per
+// step can be read as a speed.
+
+fn repeat_line(line: str, times: u64, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < times {
+        out.push_str(line)
+        i += 1
+    }
+}
+
+fn top_headers(mut out: std.bytes.Bytes) {
+    out.push_str("Return-Path: <ada@example.org>\r\n")
+    repeat_line("Received: from mail.example.org (mail.example.org [192.0.2.1])\r\n\tby mx.example.net with ESMTPS id abc123\r\n\tfor <bob@example.net>; Tue, 1 Jul 2003 10:52:37 +0200 (CEST)\r\n", 6, mut out)
+    out.push_str("DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.org; s=mail;\r\n\tbh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=;\r\n\tb=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\r\n")
+    out.push_str("From: =?utf-8?B?S292w6FjcyDDgWTDoW0=?= <adam@example.hu>\r\n")
+    out.push_str("To: Bob Example <bob@example.net>, \"Example, Carol\" <carol@example.com>\r\n")
+    out.push_str("Cc: dan@example.org\r\n")
+    out.push_str("Subject: =?iso-8859-2?Q?=DCdv=F6zl=F5_lev=E9l?= =?iso-8859-2?Q?_a_r=E9gi_bar=E1toknak?=\r\n")
+    out.push_str("Date: Tue, 1 Jul 2003 10:52:37 +0200\r\n")
+    out.push_str("Message-ID: <one.1234@example.org>\r\n")
+    out.push_str("In-Reply-To: <zero.99@example.net>\r\n")
+    out.push_str("References: <root.1@example.net> <zero.99@example.net>\r\n")
+    out.push_str("MIME-Version: 1.0\r\n")
+    repeat_line("X-Filler-Header: some value that says nothing\r\n", 8, mut out)
+}
+
+/// A plain message of about 2 KB.
+fn small_message() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    top_headers(mut out)
+    out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    repeat_line("A line of the message with an =C3=A9 in it.\r\n", 8, mut out)
+    out.into_vec()
+}
+
+/// Text and HTML, about 40 KB.
+fn letter_message() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    top_headers(mut out)
+    out.push_str("Content-Type: multipart/alternative; boundary=\"=_alt_0123456789abcdef\"\r\n\r\n")
+    out.push_str("--=_alt_0123456789abcdef\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    repeat_line("A line of the message with an =C3=A9 in it, long enough to look like text.\r\n", 100, mut out)
+    out.push_str("--=_alt_0123456789abcdef\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+    repeat_line("<tr><td style=3D\"padding:0 8px\">A cell with an =C3=A9 in it</td><td>and one more</td></tr>\r\n", 350, mut out)
+    out.push_str("--=_alt_0123456789abcdef--\r\n")
+    out.into_vec()
+}
+
+/// Text, HTML with a picture, and two files in base64: about 1 MB.
+fn files_message() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    top_headers(mut out)
+    out.push_str("Content-Type: multipart/mixed; boundary=\"=_mix\"\r\n\r\n--=_mix\r\n")
+    out.push_str("Content-Type: multipart/alternative; boundary=\"=_alt\"\r\n\r\n")
+    out.push_str("--=_alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+    repeat_line("A line of the message, long enough to look like text.\r\n", 40, mut out)
+    out.push_str("--=_alt\r\nContent-Type: multipart/related; boundary=\"=_rel\"\r\n\r\n")
+    out.push_str("--=_rel\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+    repeat_line("<tr><td>A cell</td><td>and one more</td></tr>\r\n", 200, mut out)
+    out.push_str("--=_rel\r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    repeat_line("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6\r\n", 300, mut out)
+    out.push_str("--=_rel--\r\n--=_alt--\r\n")
+    out.push_str("--=_mix\r\nContent-Type: application/pdf;\r\n\tname*0*=utf-8''sz%C3%A1mla;\r\n\tname*1*=%202024.pdf\r\nContent-Disposition: attachment;\r\n\tfilename*0*=utf-8''sz%C3%A1mla;\r\n\tfilename*1*=%202024.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    repeat_line("JVBERi0xLjQKJcfsj6IKNSAwIG9iago8PC9MZW5ndGggNiAwIFIvRmlsdGVyIC9GbGF0ZURlY29k\r\n", 12000, mut out)
+    out.push_str("--=_mix--\r\n")
+    out.into_vec()
+}
+
+pub fn bench_parse_small_2kb(mut b: std.perf.Bencher) -> u64 {
+    let src = small_message()
+    let acc: u64 = 0
+    while b.step() {
+        let m = mime.parse(src)
+        acc = acc.wrapping_add(m.parts.len() + m.headers_to)
+    }
+    acc
+}
+
+pub fn bench_parse_letter_40kb(mut b: std.perf.Bencher) -> u64 {
+    let src = letter_message()
+    let acc: u64 = 0
+    while b.step() {
+        let m = mime.parse(src)
+        acc = acc.wrapping_add(m.parts.len() + m.headers_to)
+    }
+    acc
+}
+
+pub fn bench_parse_files_1mb(mut b: std.perf.Bencher) -> u64 {
+    let src = files_message()
+    let acc: u64 = 0
+    while b.step() {
+        let m = mime.parse(src)
+        acc = acc.wrapping_add(m.parts.len() + m.headers_to)
+    }
+    acc
+}
+
+pub fn bench_body_text_quoted_printable_33kb(mut b: std.perf.Bencher) -> u64 {
+    let src = letter_message()
+    let m = mime.parse(src)
+    let html = mime.html_part(m) ?? 0
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(mime.body_text(src, m.parts[html]).len())
+    }
+    acc
+}
+
+pub fn bench_body_bytes_base64_925kb(mut b: std.perf.Bencher) -> u64 {
+    let src = files_message()
+    let m = mime.parse(src)
+    let last = m.parts.len() - 1
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(mime.body_bytes(src, m.parts[last]).len())
+    }
+    acc
+}
+
+pub fn bench_decode_words_subject(mut b: std.perf.Bencher) -> u64 {
+    let raw: [u8] = "=?iso-8859-2?Q?=DCdv=F6zl=F5_lev=E9l?= =?iso-8859-2?Q?_a_r=E9gi_bar=E1toknak?="
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(mime.decode_words(raw).len())
+    }
+    acc
+}

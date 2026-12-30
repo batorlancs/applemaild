@@ -1,0 +1,91 @@
+namespace applemaild
+
+fn small_index() -> FindIndex needs { std.tasks.Tasks } {
+    let b = FindBuilder.new()
+    let docs: Vec<Doc> = [
+        Doc { row: 11, day: 1, subject: "Invoice 24-1183", people: "Dr. Lena Maurer praxis@example.com", files: "invoice-24-1183.pdf", text: "Our invoice for the ceramic filling. Payable within 30 days." },
+        Doc { row: 12, day: 2, subject: "Haftpflichtversicherungsnachweis", people: "Anna Weiss anna@example.org", files: "", text: "Anbei der Nachweis für die Wohnung in der Hauptstraße." },
+        Doc { row: 13, day: 3, subject: "Lunch on Friday", people: "Bela Kiss bela@example.net", files: "", text: "Shall we meet at noon?\n\nOn Monday Anna wrote:\n> the invoice is attached" },
+        Doc { row: 14, day: 4, subject: "Müllabfuhr", people: "city@example.org", files: "kalender.ics", text: "Die Tonnen werden am Dienstag geleert." },
+    ]
+    b.add(move docs)
+    FindBuilder.done(move b)
+}
+
+fn rows_for(x: FindIndex, q: str) -> Vec<i64> {
+    let (found, _) = x.search(ways_of_asking(q), all_ways(), 10, { _ => true })
+    [x.rows[f.doc.to_u64()] for f in found]
+}
+
+test "find: the message a word is in, the subject before the quoted text" {
+    provide { std.tasks.PoolTasks } {
+        let x = small_index()
+        assert rows_for(x, "invoice") == [11, 13]
+        assert rows_for(x, "maurer")[0] == 11
+        assert rows_for(x, "zebra").len() == 0
+        assert rows_for(x, "").len() == 0
+        assert rows_for(x, "| |").len() == 0
+    }
+}
+
+test "find: other spellings, endings, parts of words and slips" {
+    provide { std.tasks.PoolTasks } {
+        let x = small_index()
+        assert rows_for(x, "hauptstrasse")[0] == 12
+        assert rows_for(x, "muellabfuhr")[0] == 14
+        assert rows_for(x, "invoices")[0] == 11
+        assert rows_for(x, "versicherung")[0] == 12
+        assert rows_for(x, "1183")[0] == 11
+        assert rows_for(x, "invocie")[0] == 11
+        assert rows_for(x, "kalender")[0] == 14
+    }
+}
+
+test "find: two ways of asking find what each finds" {
+    provide { std.tasks.PoolTasks } {
+        let x = small_index()
+        assert rows_for(x, "dentist bill | invoice filling")[0] == 11
+        // The lunch mail fits two of these three ways, in full and in part.
+        let both = rows_for(x, "dentist bill | invoice filling | lunch")
+        assert both == [13, 11]
+    }
+}
+
+test "find: only what is allowed, and why it was found" {
+    provide { std.tasks.PoolTasks } {
+        let x = small_index()
+        let (found, meant) = x.search(ways_of_asking("invocie"), all_ways(), 10, { row => row != 11 })
+        assert found.len() == 1
+        assert x.rows[found[0].doc.to_u64()] == 13
+        assert x.why(found[0].doc, meant) == ["invoice"]
+    }
+}
+
+test "find: an index of nothing answers" {
+    let x = no_index()
+    assert rows_for(x, "anything at all").len() == 0
+}
+
+test "find: mistakes counts slips, and two swapped letters as one" {
+    assert mistakes("invoice", "invoice", 2) == 0
+    assert mistakes("invocie", "invoice", 2) == 1
+    assert mistakes("invoce", "invoice", 2) == 1
+    assert mistakes("inviuce", "invoice", 2) == 2
+    assert mistakes("abc", "xyzuvw", 2) == 3
+}
+
+test "find: loose spelling" {
+    assert std.text.from_utf8_lossy(loose("strasse").view_of()) == std.text.from_utf8_lossy(loose("strase").view_of())
+    assert std.text.from_utf8_lossy(loose("mueller").view_of()) == std.text.from_utf8_lossy(loose("muller").view_of())
+    assert std.text.from_utf8_lossy(loose("1100").view_of()) == "1100"
+    assert std.text.from_utf8_lossy(loose("queue").view_of()) != ""
+}
+
+test "find: words with nothing to hold on to do not stop it" {
+    provide { std.tasks.PoolTasks } {
+        let x = small_index()
+        for q in ["a", "ab", "x*", "é", "\u{1F600}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "日本語", "- - -", "0"] {
+            let _ = rows_for(x, q)
+        }
+    }
+}

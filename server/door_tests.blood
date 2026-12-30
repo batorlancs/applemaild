@@ -1,0 +1,34 @@
+namespace applemaild
+
+fn door(host: str, origin: Option<str>, auth: Option<str>) -> u16 {
+    if refused(.Some(host.clone()), origin, auth, 8025, "0123456789abcdef") is .Some(r) { return r.status }
+    200
+}
+
+test "door: only with the token" {
+    assert door("127.0.0.1:8025", .None, .Some("Bearer 0123456789abcdef")) == 200
+    assert door("localhost:8025", .None, .Some("bearer 0123456789abcdef")) == 200
+    assert door("127.0.0.1:8025", .None, .None) == 401
+    assert door("127.0.0.1:8025", .None, .Some("")) == 401
+    assert door("127.0.0.1:8025", .None, .Some("Bearer ")) == 401
+    assert door("127.0.0.1:8025", .None, .Some("Bearer 0123456789abcdee")) == 401
+    assert door("127.0.0.1:8025", .None, .Some("Bearer 0123456789abcdef0")) == 401
+    assert door("127.0.0.1:8025", .None, .Some("Basic 0123456789abcdef")) == 401
+    assert door("127.0.0.1:8025", .None, .Some("0123456789abcdef")) == 401
+}
+
+test "door: not from a page, not under another name, even with the token" {
+    let good = "Bearer 0123456789abcdef"
+    assert door("127.0.0.1:8025", .Some("https://example.com"), .Some(good.clone())) == 403
+    assert door("127.0.0.1:8025", .Some("null"), .Some(good.clone())) == 403
+    assert door("evil.example:8025", .None, .Some(good.clone())) == 403
+    assert door("127.0.0.1", .None, .Some(good.clone())) == 403
+    assert door("127.0.0.1:9000", .None, .Some(good.clone())) == 403
+    assert door("127.0.0.1:8025.evil.example", .None, .Some(good.clone())) == 403
+    assert door("", .None, .Some(good)) == 403
+}
+
+test "door: an empty token lets nobody in" {
+    assert !same_secret("", "")
+    assert refused(.Some("127.0.0.1:8025"), .None, .Some("Bearer "), 8025, "") is .Some(_)
+}

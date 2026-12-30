@@ -1,0 +1,19 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/applemaild
+# invented mail built by tests/fixtures/build.py
+/tests/fixtures/out*/
+__pycache__/
+.DS_Store
+# agents' own worktrees and one person's settings
+/.claude/worktrees/
+/.claude/settings.local.json
+/out/
+*.pyc
+/bench/.venv/

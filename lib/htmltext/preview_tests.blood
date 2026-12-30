@@ -1,0 +1,45 @@
+namespace htmltext
+
+priv fn chars_in(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    count
+}
+
+test "preview is one line with single spaces" {
+    assert preview("  Hello\n\n  wide\t\tworld \r\n", 100) == "Hello wide world"
+    assert preview("- one\n- two\na\tb", 100) == "- one - two a b"
+    assert preview("", 10) == ""
+    assert preview(" \n\t ", 10) == ""
+}
+
+test "preview cuts at the character count and never after a space" {
+    assert preview("Hello world", 0) == ""
+    assert preview("Hello world", 1) == "H"
+    assert preview("Hello world", 5) == "Hello"
+    assert preview("Hello world", 6) == "Hello"
+    assert preview("Hello world", 7) == "Hello w"
+    assert preview("Hello world", 11) == "Hello world"
+    assert preview("Hello world", std.u64.MAX) == "Hello world"
+}
+
+test "preview counts characters, not bytes" {
+    assert preview("árvíztűrő tükörfúrógép", 3) == "árv"
+    assert preview("árvíztűrő tükörfúrógép", 11) == "árvíztűrő t"
+    assert preview("日本語のテキスト", 4) == "日本語の"
+    assert preview("😀😀😀", 2) == "😀😀"
+}
+
+test "preview removes invisible padding" {
+    assert preview("Shipped\u{200C}\u{00A0}\u{034F} \u{200C}\u{00A0}\u{00AD}\u{2800}", 50) == "Shipped"
+    assert preview("a\u{00A0}\u{00A0}b\u{200B}c", 50) == "a bc"
+    assert preview("\u{FEFF}Hi", 50) == "Hi"
+    assert preview("a\u{0001}b\u{007F}c", 50) == "abc"
+}
+
+test "preview of a converted message" {
+    let text = to_text("<h1>Your order</h1><p>It shipped today.&nbsp;&zwnj;&nbsp;&zwnj;</p><ul><li>One item</li></ul>")
+    assert text == "Your order\n\nIt shipped today.\n\n- One item"
+    assert preview(text, 200) == "Your order It shipped today. - One item"
+    assert preview(text, 14) == "Your order It"
+}

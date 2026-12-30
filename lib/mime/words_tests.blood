@@ -1,0 +1,92 @@
+namespace mime
+
+test "decode_words: plain text stays" {
+    assert decode_words("Lunch on Friday") == "Lunch on Friday"
+    assert decode_words("") == ""
+    assert decode_words("a = b ? c =? d ?= e") == "a = b ? c =? d ?= e"
+}
+
+test "decode_words: utf-8 in B and Q" {
+    assert decode_words("=?UTF-8?B?w4FydsOtenTFsXLFkSB0w7xrw7ZyZsO6csOzZ8OpcA==?=") == "Árvíztűrő tükörfúrógép"
+    assert decode_words("=?utf-8?Q?=C3=81rv=C3=ADzt=C5=B1r=C5=91_t=C3=BCk=C3=B6rf=C3=BAr=C3=B3g=C3=A9p?=") == "Árvíztűrő tükörfúrógép"
+    assert decode_words("=?utf-8?q?lower_case_q?=") == "lower case q"
+}
+
+test "decode_words: iso-8859-2 and windows-1250 (Hungarian)" {
+    // "Árvíztűrő tükörfúrógép" has the same bytes in both.
+    assert decode_words("=?ISO-8859-2?Q?=C1rv=EDzt=FBr=F5_t=FCk=F6rf=FAr=F3g=E9p?=") == "Árvíztűrő tükörfúrógép"
+    assert decode_words("=?windows-1250?Q?=C1rv=EDzt=FBr=F5_t=FCk=F6rf=FAr=F3g=E9p?=") == "Árvíztűrő tükörfúrógép"
+    assert decode_words("=?iso-8859-2?B?wXJ27Xp0+3L1IHT8a/ZyZvpy82fpcA==?=") == "Árvíztűrő tükörfúrógép"
+    // They differ above 0x80: 0x8A is S caron in windows-1250 and a control in ISO-8859-2.
+    assert decode_words("=?windows-1250?Q?=8Akoda_=96_=84id=E9zet=94?=") == "Škoda – „idézet”"
+    assert decode_words("=?cp1250?Q?=8A?=") == "Š"
+    assert decode_words("=?iso8859-2?Q?=A9koda?=") == "Škoda"
+}
+
+test "decode_words: iso-8859-1, iso-8859-15 and windows-1252" {
+    assert decode_words("=?ISO-8859-1?Q?caf=E9_cr=E8me?=") == "café crème"
+    assert decode_words("=?iso-8859-15?Q?5_=A4_and_=BD?=") == "5 € and œ"
+    assert decode_words("=?iso-8859-1?Q?5_=A4?=") == "5 ¤"
+    assert decode_words("=?windows-1252?Q?5_=80_=96_=93quoted=94?=") == "5 € – “quoted”"
+    assert decode_words("=?us-ascii?Q?plain_words?=") == "plain words"
+    assert decode_words("=?latin1?Q?=FC?= =?Latin2?Q?=FB?=") == "üű"
+}
+
+test "decode_words: other single-byte charsets" {
+    assert decode_words("=?koi8-r?B?8NLJ18XU?=") == "Привет"
+    assert decode_words("=?windows-1251?B?z/Do4uXy?=") == "Привет"
+    assert decode_words("=?iso8859-7?Q?=C3=E5=E9=DC?=") == "Γειά"
+    assert decode_words("=?iso-8859-9?Q?=DDstanbul?=") == "İstanbul"
+}
+
+test "decode_words: white space between encoded words is dropped, elsewhere kept" {
+    assert decode_words("=?utf-8?Q?one?= =?utf-8?Q?two?=") == "onetwo"
+    assert decode_words("=?utf-8?Q?one?=\r\n\t=?utf-8?Q?two?=") == "onetwo"
+    assert decode_words("=?utf-8?Q?one?= and =?utf-8?Q?two?=") == "one and two"
+    assert decode_words("Re: =?utf-8?Q?one?= (x)") == "Re: one (x)"
+    assert decode_words("  =?utf-8?Q?one?=") == "  one"
+    assert decode_words("=?utf-8?Q?one?==?utf-8?Q?two?=") == "onetwo"
+}
+
+test "decode_words: a character cut in two between words is joined" {
+    // "ű" is C5 B1 in UTF-8: one byte in each word.
+    assert decode_words("=?utf-8?Q?t=C5?= =?utf-8?Q?=B1z?=") == "tűz"
+    assert decode_words("=?utf-8?B?dMU=?= =?utf-8?B?sXo=?=") == "tűz"
+    // Different charsets are not joined.
+    assert decode_words("=?utf-8?Q?t=C5?= =?iso-8859-1?Q?=B1z?=") == "t\u{FFFD}±z"
+}
+
+test "decode_words: language tag, odd charsets, broken words" {
+    assert decode_words("=?utf-8*en?Q?tagged?=") == "tagged"
+    // A charset that is not known: UTF-8 when it fits, windows-1252 when not.
+    assert decode_words("=?x-unknown?Q?caf=C3=A9?=") == "café"
+    assert decode_words("=?x-unknown?Q?caf=E9?=") == "café"
+    // Not whole: kept as written.
+    assert decode_words("=?utf-8?Q?no end") == "=?utf-8?Q?no end"
+    assert decode_words("=?utf-8?X?abc?=") == "=?utf-8?X?abc?="
+    assert decode_words("=??Q?abc?=") == "=??Q?abc?="
+    assert decode_words("=?utf-8?Q?") == "=?utf-8?Q?"
+    assert decode_words("=?") == "=?"
+    assert decode_words("=?utf-8?Q??=") == ""
+    // Spaces inside a Q word are against the rule but are read.
+    assert decode_words("=?utf-8?Q?two words?=") == "two words"
+    // Bad base64 and a bad escape do not stop anything.
+    assert decode_words("=?utf-8?B?!!!?=") == ""
+    assert decode_words("=?utf-8?Q?a=ZZb=4?=") == "a=ZZb=4"
+    assert decode_words("=?utf-8?Q?=FF=FE?=") == "\u{FFFD}\u{FFFD}"
+}
+
+test "decode_words: raw 8-bit bytes" {
+    // UTF-8 written straight into the header.
+    assert decode_words("Tárgy: tűz") == "Tárgy: tűz"
+    // Latin bytes written straight into the header: read as windows-1252.
+    assert decode_words([0x54, 0xE1, 0x72, 0x67, 0x79]) == "Tárgy"
+    assert decode_words([0xE9, ' ', '=', '?', 'u', 't', 'f', '-', '8', '?', 'Q', '?', 'x', '?', '=', ' ', 0xE9]) == "é x é"
+}
+
+test "subjects in several charsets through parse" {
+    let m = parse("Subject: =?iso-8859-2?Q?=DCdv=F6zl=F5?=\r\n =?iso-8859-2?Q?_lev=E9l?=\r\nFrom: =?utf-8?B?S292w6FjcyDDgWTDoW0=?= <adam@example.hu>\r\n\r\n")
+    assert m.subject == "Üdvözlő levél"
+    assert m.from[0].name == "Kovács Ádám"
+    assert m.from[0].address == "adam@example.hu"
+}

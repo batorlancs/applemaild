@@ -1,0 +1,145 @@
+namespace applemaild
+
+// Everything applemaild ever says to Mail.app is in this file, and `tests/guard.sh` reads it:
+// start Mail without a window, ask it to look for new mail, and ask it to save one attachment
+// (which makes Mail download it). Nothing here can change a message.
+
+
+/// The script that saves every attachment of one message into a folder. Saving makes Mail
+/// download what it does not have, and from then on Mail keeps each file in its own store,
+/// under the right part number. All of them, because Mail's name for an attachment is not
+/// always the name the message gives it, so one cannot be picked by name.
+const SAVE_ATTACHMENTS: str = r#"on run argv
+set accountId to item 1 of argv
+set boxPath to item 2 of argv
+set rowId to (item 3 of argv) as integer
+set destDir to item 4 of argv
+set n to 0
+tell application "Mail"
+set box to mailbox boxPath of account id accountId
+set msg to first message of box whose id is rowId
+repeat with a in mail attachments of msg
+set n to n + 1
+try
+save a in POSIX file (destDir & "/" & n & "-" & (name of a))
+end try
+end repeat
+end tell
+return n
+end run"#
+
+/// Asks Mail to look for new mail in every account. Only when it runs: `tell` alone would start
+/// Mail again each time the user quits it. The timeout keeps checks from piling up when Mail hangs.
+const CHECK: str = r#"if application "Mail" is running then
+with timeout of 4 seconds
+tell application "Mail" to check for new mail
+end timeout
+end if"#
+
+/// Runs the check in its second argument, but with `unless-locked` only while the screen is not locked.
+const CHECK_WHEN: str = r#"if [ "$1" = unless-locked ] && /usr/sbin/ioreg -n Root -d1 | /usr/bin/grep -q '"IOConsoleLocked" = Yes'; then exit 0; fi
+exec /usr/bin/osascript -e "$2""#
+
+/// Starts a program and does not wait for it. The shell in between exits at once, so the
+/// program is not left behind as a finished child of this one.
+fn start(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("\"$@\" >/dev/null 2>&1 &")
+    cmd.args.push("sh")
+    for a in argv { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 5000000000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+pub fn mail_is_running() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pgrep")
+    cmd.args.push("-x")
+    cmd.args.push("Mail")
+    cmd.timeout_ns = 2000000000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+/// Opens Mail in the background with no window, so it can fetch. Does nothing when it runs.
+pub fn start_mail_hidden() -> bool needs { std.sys.Process } {
+    start(["/usr/bin/open", "-g", "-j", "-b", "com.apple.mail"])
+}
+
+/// Takes about 40 ms of processor time beside the server, which does not wait for it.
+pub fn check_for_new_mail(even_locked: bool) -> bool needs { std.sys.Process } {
+    start(["/bin/sh", "-c", CHECK_WHEN, "sh", if even_locked { "always" } else { "unless-locked" }, CHECK])
+}
+
+/// The same for the one account that is signed in with this address.
+const CHECK_ONE: str = r#"on run argv
+if application "Mail" is running then
+with timeout of 4 seconds
+tell application "Mail" to check for new mail for (first account whose user name is (item 1 of argv))
+end timeout
+end if
+end run"#
+
+pub fn check_account(address: str) -> bool needs { std.sys.Process } {
+    start(["/usr/bin/osascript", "-e", CHECK_ONE, address.clone()])
+}
+
+/// Opens a page in the browser.
+pub fn open_page(url: str) -> bool needs { std.sys.Process } {
+    start(["/usr/bin/open", url.clone()])
+}
+
+pub fn screen_is_locked() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(r#"/usr/sbin/ioreg -n Root -d1 | /usr/bin/grep -q '"IOConsoleLocked" = Yes'"#)
+    cmd.timeout_ns = 2000000000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+/// Asks Mail to save the attachments of one message into `dest_dir`.
+pub fn fetch_attachments(account: str, mailbox_path: str, rowid: i64, dest_dir: str) -> bool needs { std.sys.Process } {
+    start(["/usr/bin/osascript", "-e", SAVE_ATTACHMENTS, account.clone(), mailbox_path.clone(), "${rowid}", dest_dir.clone()])
+}
+
+/// Where Mail saves the copies of files that applemaild asked it to download.
+pub fn fetched_dir(data_dir: str, key: u64) -> str {
+    "${data_dir}/fetched/${key_text(key)}"
+}
+
+/// Asks Mail to download the files of a message, at most once a minute for the same message,
+/// however often a client comes back. Mail saves copies into applemaild's folder; they are
+/// only used when Mail does not also keep the file in its own store.
+pub fn request_files(data_dir: str, key: u64, account: str, mailbox_path: str, rowid: i64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = fetched_dir(data_dir, key)
+    let marker = "${dir}.asked"
+    let asked = try { std.sys.Fs.stat(marker)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+    if std.time.wall_ns() - asked < 60000000000 { return true }
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(marker, [])?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    made && fetch_attachments(account, mailbox_path, rowid, dir)
+}
+
+/// The copy Mail saved for us of the file called `name`, when there is exactly one.
+pub fn fetched_copy(data_dir: str, key: u64, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.len() == 0 { return .None }
+    let dir = fetched_dir(data_dir, key)
+    let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let found: Option<str> = .None
+    for e in names {
+        let n = e.name
+        let dash = n.find("-") ?? n.len()
+        if dash >= n.len() || n[dash + 1..n.len()] != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some("${dir}/${n}")
+    }
+    found
+}
+
+/// Starts `applemaild index` beside the server. It reads Mail's files and writes only
+/// applemaild's own store; a second one that finds the first running leaves at once.
+pub fn start_indexer(cfg: Config) -> bool needs { std.sys.Process } {
+    start([cfg.program.clone(), "index", "--quiet", "--mail", cfg.mail_root.clone(), "--accounts", cfg.accounts_db.clone(), "--data", cfg.data_dir.clone()])
+}

@@ -1,0 +1,211 @@
+namespace applemaild
+
+/// `GET /v1/messages` and `GET /v1/search`: the matching messages, newest first, one page.
+pub fn list_messages(mut o: std.bytes.Bytes, s: Snapshot, q: [u8], revision: u64, count_all: bool) -> u16 {
+    let f = match Filter.parse(s, q, true) {
+        .Ok(f) => f,
+        .Err(what) => return problem(mut o, 404, "not_found", "no such ${what}"),
+    }
+    let limit = list_limit(q)
+    let all = f.mailbox == NONE
+    let empty: Vec<u32> = []
+    let list: [u32] = if all { empty } else { s.in_mailbox[f.mailbox.to_u64()] }
+    let end = if all { s.len() } else { list.len() }
+    let at = page_start(s, list, all, query_value(q, "before") ?? "")
+    o.push_byte('{')
+    j_num(mut o, "revision", revision)
+    open(mut o, "messages", '[')
+    let shown: u64 = 0
+    let total: u64 = 0
+    let last: u64 = 0
+    let more = false
+    let brief = is_on(q, "brief")
+    while at < end {
+        let i = if all { at } else { list[at].to_u64() }
+        at += 1
+        if !f.matches(s, i) { continue }
+        total += 1
+        if shown < limit {
+            put_entry(mut o, s, i, brief)
+            shown += 1
+            last = i
+        } else {
+            more = true
+            if !count_all { break }
+        }
+    }
+    close(mut o, ']')
+    if count_all { j_num(mut o, "total", total) }
+    if more { put_next(mut o, s, last) }
+    close(mut o, '}')
+    200
+}
+
+/// `GET /v1/conversations`: conversations that hold a matching message, by that message's date.
+pub fn list_conversations(mut o: std.bytes.Bytes, s: Snapshot, q: [u8], revision: u64) -> u16 {
+    let f = match Filter.parse(s, q, true) {
+        .Ok(f) => f,
+        .Err(what) => return problem(mut o, 404, "not_found", "no such ${what}"),
+    }
+    let limit = list_limit(q)
+    let all = f.mailbox == NONE
+    let empty: Vec<u32> = []
+    let list: [u32] = if all { empty } else { s.in_mailbox[f.mailbox.to_u64()] }
+    let end = if all { s.len() } else { list.len() }
+    let at = page_start(s, list, all, query_value(q, "before") ?? "")
+    let seen: Set<i64> = Set.new()
+    o.push_byte('{')
+    j_num(mut o, "revision", revision)
+    open(mut o, "conversations", '[')
+    let shown: u64 = 0
+    let last: u64 = 0
+    let more = false
+    while at < end {
+        let i = if all { at } else { list[at].to_u64() }
+        at += 1
+        if !f.matches(s, i) { continue }
+        let c = s.conversation[i]
+        if seen.contains(c) { continue }
+        if shown == limit { more = true; break }
+        let _ = seen.insert(c)
+        if s.by_conversation.get_view(c) is .Some(members) {
+            put_conversation(mut o, s, c, members.view_of(), false, false)
+            shown += 1
+            last = i
+        }
+    }
+    close(mut o, ']')
+    if more { put_next(mut o, s, last) }
+    close(mut o, '}')
+    200
+}
+
+/// `POST /v1/refresh`: asks Mail to look for new mail now, and loads its index again.
+fn refresh_now(mut st: State, mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+    let asked = st.cfg.control_mail && check_for_new_mail(true)
+    if asked { st.asked.checked_ns = std.perf.now_ns() }
+    st.sync.dirty_ns = 1
+    let _ = st.refresh(std.perf.now_ns())
+    o.push_byte('{')
+    j_num(mut o, "revision", st.revision)
+    j_bool(mut o, "asked_mail", asked)
+    close(mut o, '}')
+    json(200)
+}
+
+/// `GET /v1/conversations/{id}` and `GET /v1/messages/{id}/conversation`: all of one conversation.
+fn one_conversation(mut o: std.bytes.Bytes, s: Snapshot, id: i64, q: [u8]) -> u16 {
+    let .Some(members) = s.by_conversation.get_view(id) else { return problem(mut o, 404, "not_found", "no such conversation") }
+    put_conversation(mut o, s, id, members.view_of(), true, is_on(q, "brief"))
+    200
+}
+
+/// `GET /v1/search`: which of the searches answers.
+fn search(mut st: State, q: [u8], mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib } {
+    let .Some(words) = query_value(q, "q") else { return problem(mut o, 400, "bad_request", "q is missing") }
+    let scope = query_value(q, "in") ?? "best"
+    let stored = st.has_store()
+    if scope == "best" {
+        // The exact search answers for a phrase, and until the ranked index is built, a moment
+        // after the start.
+        if !words.contains("\"") && st.find.builds > 0 { return search_best(mut o, st.find.index, st.store.db, st.snap, q, st.revision) }
+        scope = "all"
+    }
+    if scope == "body" && !stored { return problem(mut o, 503, "index_not_ready", "the search index is not built yet") }
+    // What memory can answer needs no store.
+    if !stored || (scope != "body" && scope != "all") { return list_messages(mut o, st.snap, q, st.revision, true) }
+    search_bodies(mut o, st.store.db, st.snap, q, st.revision)
+}
+
+/// The routes by number: what the router gives back, and what an MCP tool asks for.
+pub const HEALTH: u32 = 0
+pub const ACCOUNTS: u32 = 1
+pub const MAILBOXES: u32 = 2
+pub const MESSAGES: u32 = 3
+pub const MESSAGE: u32 = 4
+pub const CONVERSATIONS: u32 = 5
+pub const CONVERSATION: u32 = 6
+pub const SEARCH: u32 = 7
+pub const CHANGES: u32 = 8
+pub const MESSAGE_CONVERSATION: u32 = 9
+pub const MESSAGE_RAW: u32 = 10
+pub const MESSAGE_FILE: u32 = 11
+pub const MCP: u32 = 12
+pub const REFRESH: u32 = 13
+pub const MCP_STREAM: u32 = 14
+/// `server/live.blood` answers this one.
+pub const EVENTS: u32 = 15
+
+/// Answers one request into `o`.
+pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+    st.requests += 1
+    let s = st.snap
+    match route {
+        HEALTH => json(put_health(mut o, st)),
+        ACCOUNTS => json(put_accounts(mut o, s)),
+        MAILBOXES => json(put_mailboxes(mut o, s, q)),
+        MESSAGES => json(list_messages(mut o, s, q, st.revision, false)),
+        CONVERSATIONS => json(list_conversations(mut o, s, q, st.revision)),
+        CONVERSATION => json(one_conversation(mut o, s, std.num.parse_i64(id) ?? -1, q)),
+        SEARCH => json(search(mut st, q, mut o)),
+        CHANGES => json(put_changes_since(mut o, st, std.num.max(number(q, "since", -1), -1), std.u64.MAX)),
+        MESSAGE | MESSAGE_CONVERSATION | MESSAGE_RAW | MESSAGE_FILE => {
+            let .Some(i) = find_message(s, id) else { return json(problem(mut o, 404, "not_found", "no such message")) }
+            match route {
+                MESSAGE => json(put_detail(mut o, st.cfg.mail_root, s, i, q)),
+                MESSAGE_CONVERSATION => json(one_conversation(mut o, s, s.conversation[i], q)),
+                MESSAGE_RAW => put_raw(mut o, st.cfg.mail_root, s, i),
+                _ => put_file_bytes(mut o, st.cfg, s, i, part, is_on(q, "path")),
+            }
+        },
+        _ => json(problem(mut o, 404, "not_found", "no such route")),
+    }
+}
+
+pub fn door_says(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> Option<Refusal> {
+    std.sync.Shared.with_mutex(state, { mut st => refused(req.header("host"), req.header("origin"), req.header("authorization"), st.cfg.port, st.token) })
+}
+
+layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/health", HEALTH)?
+        b.add(.Get, "/v1/accounts", ACCOUNTS)?
+        b.add(.Get, "/v1/mailboxes", MAILBOXES)?
+        b.add(.Get, "/v1/messages", MESSAGES)?
+        b.add(.Get, "/v1/messages/{id}", MESSAGE)?
+        b.add(.Get, "/v1/conversations", CONVERSATIONS)?
+        b.add(.Get, "/v1/conversations/{id}", CONVERSATION)?
+        b.add(.Get, "/v1/search", SEARCH)?
+        b.add(.Get, "/v1/changes", CHANGES)?
+        b.add(.Get, "/v1/messages/{id}/conversation", MESSAGE_CONVERSATION)?
+        b.add(.Get, "/v1/messages/{id}/raw", MESSAGE_RAW)?
+        b.add(.Get, "/v1/messages/{id}/files/{part}", MESSAGE_FILE)?
+        b.add(.Post, "/mcp", MCP)?
+        b.add(.Post, "/v1/refresh", REFRESH)?
+        b.add(.Get, "/mcp", MCP_STREAM)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        // Before anything else: a stranger does not even learn which routes there are.
+        if door_says(state, req) is .Some(no) {
+            let o = std.bytes.Bytes.new()
+            let status = problem(mut o, no.status, no.code, no.message)
+            finish(mut o)
+            return http.Response { status, content_type: "application/json", headers: if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }, body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+        }
+        if http.unmatched_response(req) is .Some(found) { return found.into_json_error() }
+        let o = std.bytes.Bytes.with_capacity(32768)
+        let id = req.param(0) ?? ""
+        let part = req.param(1) ?? ""
+        let route = req.route_id()
+        let reply = std.sync.Shared.with_mutex(state, { mut st =>
+            if route == MCP { mcp(mut st, req.body_bytes(), mut o) }
+            else if route == REFRESH { refresh_now(mut st, mut o) }
+            // MCP over HTTP: this server has no stream to offer, which the protocol says with 405.
+            else if route == MCP_STREAM { let _ = problem(mut o, 405, "post_only", "send JSON-RPC with POST"); Reply { status: 405, kind: "application/json", headers: "Allow: POST\r\n" } }
+            else { answer(mut st, route, id, part, req.query(), mut o) }
+        })
+        if reply.kind == "application/json" { finish(mut o) }
+        http.Response { status: reply.status, content_type: reply.kind, headers: reply.headers, body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+    }
+}

@@ -1,0 +1,379 @@
+{
+ "schema": 1,
+ "label": "baseline",
+ "started": "2026-12-30 02:45",
+ "machine": {
+  "model": "Mac16,1",
+  "cpu": "Apple M4",
+  "cores": 10,
+  "memory_gb": 16,
+  "macos": "27.2.1",
+  "build": "26B131",
+  "python": "3.12.11",
+  "mail_running": true
+ },
+ "mailbox": {
+  "messages": 63174,
+  "mailboxes": 60,
+  "accounts": 6,
+  "index_bytes": 146731008
+ },
+ "method": {
+  "probe_cutoff_s": 10.0,
+  "warmup": 5,
+  "runs": 10,
+  "limit": 50,
+  "all_limit": 5000
+ },
+ "words": [
+  {
+   "word": "meeting",
+   "subject_rows": 91,
+   "subject_rows_not_deleted": 91,
+   "subject_distinct_messages": 91
+  },
+  {
+   "word": "invoice",
+   "subject_rows": 72,
+   "subject_rows_not_deleted": 72,
+   "subject_distinct_messages": 72
+  },
+  {
+   "word": "update",
+   "subject_rows": 1348,
+   "subject_rows_not_deleted": 1348,
+   "subject_distinct_messages": 1347
+  }
+ ],
+ "servers": {
+  "imdinu": {
+   "name": "imdinu/apple-mail-mcp",
+   "kind": "mcp",
+   "note": "Python. Own FTS5 index over every message body, built once by setup.sh.",
+   "scenarios": {},
+   "status": "not installed"
+  },
+  "bastianzim": {
+   "name": "BastianZim/apple-mail-mcp",
+   "kind": "mcp",
+   "note": "Python. Reads Mail's index and the message files. Body search scans recent files.",
+   "scenarios": {},
+   "status": "not installed"
+  },
+  "rusty": {
+   "name": "rusty_apple_mail_mcp",
+   "kind": "mcp",
+   "note": "Rust. Reads Mail's index. No body search.",
+   "scenarios": {},
+   "status": "not installed"
+  },
+  "pl-lyfx": {
+   "name": "pl-lyfx/apple-mail-mcp",
+   "kind": "mcp",
+   "note": "Python, one file. Reads Mail's index. No listing, no fetch by id, no body search.",
+   "scenarios": {},
+   "status": "not installed"
+  },
+  "patrickfreyer": {
+   "name": "mcp-apple-mail (patrickfreyer)",
+   "kind": "mcp",
+   "note": "Python. Every call is an AppleScript round trip to Mail. Started with --read-only.",
+   "scenarios": {
+    "cold_start": {
+     "status": "ok",
+     "probe_ms": 457.42,
+     "median_ms": 458.164,
+     "p5_ms": 452.888,
+     "p95_ms": 466.092,
+     "min_ms": 452.861,
+     "max_ms": 467.876,
+     "runs_ms": [
+      452.92,
+      457.097,
+      459.765,
+      463.91,
+      452.861,
+      459.23,
+      467.876,
+      454.27,
+      462.368,
+      454.761
+     ],
+     "items": 1,
+     "items_stable": true,
+     "bytes": null
+    },
+    "accounts": {
+     "status": "ok",
+     "probe_ms": 140.86,
+     "median_ms": 134.137,
+     "p5_ms": 133.166,
+     "p95_ms": 142.463,
+     "min_ms": 133.164,
+     "max_ms": 143.087,
+     "runs_ms": [
+      141.7,
+      143.087,
+      133.164,
+      140.259,
+      133.358,
+      133.169,
+      133.253,
+      134.916,
+      141.613,
+      133.351
+     ],
+     "items": 5,
+     "items_stable": true,
+     "bytes": 368
+    },
+    "list": {
+     "status": "skipped",
+     "reason": "probe took 19.5 s, over the limit of 10 s",
+     "probe_ms": 19488.158,
+     "items": 201,
+     "bytes": 219894
+    },
+    "get": {
+     "status": "skipped",
+     "reason": "probe took 18.2 s, over the limit of 10 s",
+     "probe_ms": 18224.262,
+     "items": 1,
+     "bytes": 24736,
+     "body_chars": 1175,
+     "id_kind": "str"
+    },
+    "search_subject:meeting": {
+     "status": "ok",
+     "probe_ms": 5770.75,
+     "median_ms": 5711.702,
+     "p5_ms": 5133.231,
+     "p95_ms": 5844.041,
+     "min_ms": 4723.251,
+     "max_ms": 5941.77,
+     "runs_ms": [
+      5708.209,
+      5723.318,
+      5724.595,
+      5692.948,
+      5683.136,
+      5715.194,
+      5634.318,
+      4723.251,
+      5941.77,
+      5717.536
+     ],
+     "items": 50,
+     "items_stable": true,
+     "bytes": 55164,
+     "has_more": true,
+     "all": {
+      "status": "skipped",
+      "reason": "took over 30 s",
+      "busy_after_s": 5.7,
+      "limit": 5000
+     }
+    },
+    "search_subject:invoice": {
+     "status": "skipped",
+     "reason": "probe took over 60 s",
+     "busy_after_s": 5.7
+    },
+    "search_subject:update": {
+     "status": "skipped",
+     "reason": "probe took 24.0 s, over the limit of 10 s",
+     "probe_ms": 23970.426,
+     "items": 50,
+     "bytes": 50509,
+     "has_more": true
+    },
+    "search_body:meeting": {
+     "status": "skipped",
+     "reason": "probe took over 60 s",
+     "busy_after_s": 54.3
+    },
+    "search_body:invoice": {
+     "status": "skipped",
+     "reason": "probe took over 60 s",
+     "busy_after_s": 48.6
+    },
+    "search_body:update": {
+     "status": "skipped",
+     "reason": "probe took over 60 s",
+     "busy_after_s": 42.7
+    }
+   },
+   "version": "3.3.0 (uvx cache)",
+   "command": "uvx --offline mcp-apple-mail==3.3.0 --read-only",
+   "status": "ok",
+   "server_info": {
+    "name": "Apple Mail MCP",
+    "version": "4.2.12"
+   },
+   "tools": 27
+  },
+  "sqlite-floor": {
+   "name": "SQLite floor (not a server)",
+   "kind": "floor",
+   "note": "Mail's index queried in-process, read-only. No protocol, no files.",
+   "version": "SQLite 3.54.0",
+   "status": "ok",
+   "scenarios": {
+    "accounts": {
+     "status": "ok",
+     "probe_ms": 0.029,
+     "median_ms": 0.023,
+     "p5_ms": 0.023,
+     "p95_ms": 0.024,
+     "min_ms": 0.023,
+     "max_ms": 0.024,
+     "runs_ms": [
+      0.024,
+      0.024,
+      0.023,
+      0.023,
+      0.023,
+      0.023,
+      0.023,
+      0.023,
+      0.023,
+      0.024
+     ],
+     "items": 6,
+     "items_stable": true,
+     "bytes": null
+    },
+    "list": {
+     "status": "ok",
+     "probe_ms": 1.963,
+     "median_ms": 0.054,
+     "p5_ms": 0.054,
+     "p95_ms": 0.055,
+     "min_ms": 0.054,
+     "max_ms": 0.055,
+     "runs_ms": [
+      0.055,
+      0.054,
+      0.054,
+      0.054,
+      0.054,
+      0.054,
+      0.054,
+      0.054,
+      0.054,
+      0.054
+     ],
+     "items": 50,
+     "items_stable": true,
+     "bytes": null
+    },
+    "search_subject:meeting": {
+     "status": "ok",
+     "probe_ms": 56.984,
+     "median_ms": 8.894,
+     "p5_ms": 8.86,
+     "p95_ms": 8.969,
+     "min_ms": 8.854,
+     "max_ms": 8.97,
+     "runs_ms": [
+      8.97,
+      8.897,
+      8.891,
+      8.866,
+      8.888,
+      8.938,
+      8.866,
+      8.969,
+      8.921,
+      8.854
+     ],
+     "items": 50,
+     "items_stable": true,
+     "bytes": null,
+     "all": {
+      "status": "ok",
+      "ms": 70.554,
+      "items": 91,
+      "limit": 5000
+     }
+    },
+    "search_subject:invoice": {
+     "status": "ok",
+     "probe_ms": 8.471,
+     "median_ms": 7.445,
+     "p5_ms": 7.154,
+     "p95_ms": 7.535,
+     "min_ms": 7.137,
+     "max_ms": 7.538,
+     "runs_ms": [
+      7.175,
+      7.137,
+      7.538,
+      7.408,
+      7.532,
+      7.489,
+      7.433,
+      7.42,
+      7.53,
+      7.457
+     ],
+     "items": 50,
+     "items_stable": true,
+     "bytes": null,
+     "all": {
+      "status": "ok",
+      "ms": 20.579,
+      "items": 72,
+      "limit": 5000
+     }
+    },
+    "search_subject:update": {
+     "status": "ok",
+     "probe_ms": 1.215,
+     "median_ms": 0.643,
+     "p5_ms": 0.631,
+     "p95_ms": 0.654,
+     "min_ms": 0.63,
+     "max_ms": 0.655,
+     "runs_ms": [
+      0.65,
+      0.639,
+      0.655,
+      0.634,
+      0.632,
+      0.63,
+      0.648,
+      0.653,
+      0.633,
+      0.646
+     ],
+     "items": 50,
+     "items_stable": true,
+     "bytes": null,
+     "all": {
+      "status": "ok",
+      "ms": 24.131,
+      "items": 1348,
+      "limit": 5000
+     }
+    },
+    "search_body:meeting": {
+     "status": "not offered"
+    },
+    "search_body:invoice": {
+     "status": "not offered"
+    },
+    "search_body:update": {
+     "status": "not offered"
+    },
+    "cold_start": {
+     "status": "not offered"
+    },
+    "get": {
+     "status": "not offered"
+    }
+   }
+  }
+ },
+ "seconds": 589.7
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "applemaild"
+    version: "0.1.0"
+    entry: "applemaild.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "sqlite3", source: .Path { path: "../lib/sqlite3" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "mime", source: .Path { path: "../lib/mime" }, caps: [] }
+        Dep { name: "htmltext", source: .Path { path: "../lib/htmltext" }, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

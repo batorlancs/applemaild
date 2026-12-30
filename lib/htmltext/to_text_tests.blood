@@ -1,0 +1,320 @@
+namespace htmltext
+
+// Every HTML here is invented. Nothing comes from a real mailbox.
+
+priv fn t(html: str) -> str {
+    to_text(html)
+}
+
+// ---- what is dropped ----
+
+test "plain inline markup leaves its text" {
+    assert t("<p>Hello <b>big</b> <i>world</i>!</p>") == "Hello big world!"
+    assert t("no markup at all") == "no markup at all"
+    assert t("") == ""
+    assert t("<div></div>") == ""
+}
+
+test "script, style and title go with their content" {
+    assert t("a<script>var x = '<p>no</p>';</script>b") == "ab"
+    assert t("a<style>p { color: red }</style>b") == "ab"
+    assert t("<title>Subject line</title>body") == "body"
+    assert t("a<SCRIPT type=\"text/javascript\">no()</SCRIPT >b") == "ab"
+    assert t("a<script>if (a </scripty) no()</script>b") == "ab"
+    assert t("a<style>never closed p { }") == "a"
+}
+
+test "head is dropped, also when it is never closed" {
+    let page = "<html><head><meta charset=\"utf-8\"><title>T</title><style>.a{}</style>stray</head><body><p>shown</p></body></html>"
+    assert t(page) == "shown"
+    assert t("<head><title>T</title><xml><o:p>96</o:p></xml><div>shown</div>") == "shown"
+    assert t("<head><body>shown") == "shown"
+}
+
+test "comments and conditional comments are dropped" {
+    assert t("a<!-- hidden -->b") == "ab"
+    assert t("a<!--[if mso]><table><tr><td>outlook only</td></tr></table><![endif]-->b") == "ab"
+    assert t("a<!--[if !mso]><!-->shown<!--<![endif]-->b") == "ashownb"
+    assert t("a<![if !vml]>shown<![endif]>b") == "ashownb"
+    assert t("a<!-->b<!--->c") == "abc"
+    assert t("a<!-- never closed <p>x</p>") == "a"
+    assert t("<!DOCTYPE html><?xml version=\"1.0\"?>a") == "a"
+}
+
+// ---- lines ----
+
+test "blocks start a new line" {
+    assert t("<div>a</div><div>b</div>") == "a\nb"
+    assert t("a<div>b</div>c") == "a\nb\nc"
+    assert t("<section><header>a</header><footer>b</footer></section>") == "a\nb"
+    assert t("<div><div><div>a</div></div></div><div><div>b</div></div>") == "a\nb"
+}
+
+test "br breaks the line and two leave one blank line" {
+    assert t("a<br>b") == "a\nb"
+    assert t("a<br/>b<BR />c") == "a\nb\nc"
+    assert t("a<br><br>b") == "a\n\nb"
+    assert t("a<br><br><br><br><br>b") == "a\n\nb"
+    assert t("<div>a<br></div><div>b</div>") == "a\nb"
+    assert t("<div>a</div><div><br></div><div>b</div>") == "a\n\nb"
+}
+
+test "paragraphs and headings are set apart by one blank line" {
+    assert t("<p>a</p><p>b</p>") == "a\n\nb"
+    assert t("<h1>Title</h1><p>a</p><h2>Next</h2>b") == "Title\n\na\n\nNext\n\nb"
+    assert t("<p>a</p><p></p><p></p><p>b</p>") == "a\n\nb"
+    assert t("a<hr>b") == "a\n\nb"
+}
+
+test "paragraphs written by Outlook are single lines" {
+    let mail = "<p class=MsoNormal>one<o:p></o:p></p><p class=\"MsoNormal\">two</p><p class=MsoNormal><o:p>&nbsp;</o:p></p><p class=MsoNormal>three</p>"
+    assert t(mail) == "one\ntwo\n\nthree"
+}
+
+test "never more than one blank line, no trailing space, trimmed" {
+    assert t("  <p> a </p> \n\n <p>&nbsp;</p><br><br><div> b  </div>  ") == "a\n\nb"
+    assert t("<div>a   </div>   <div>   b</div>") == "a\nb"
+    assert t("<br><br><p>a</p><br><br>") == "a"
+    assert t("a \n\t  b\r\nc") == "a b c"
+    assert t("<span>a</span> <span>b</span>") == "a b"
+    assert t("<span>a </span><span> b</span>") == "a b"
+}
+
+test "list items get a dash" {
+    assert t("<ul><li>one</li><li>two</li></ul>") == "- one\n- two"
+    assert t("before<ol><li>one<li>two</ol>after") == "before\n- one\n- two\nafter"
+    assert t("<ul><li><p>one</p></li><li></li><li>three</li></ul>") == "- one\n\n- three"
+    assert t("<ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul>") == "- one\n  - inner\n- two"
+}
+
+test "table rows are lines and cells are split by a tab" {
+    assert t("<table><tr><td>a</td><td>b</td></tr><tr><th>c</th><td>d</td></tr></table>") == "a\tb\nc\td"
+    assert t("<table><tr><td></td><td>a</td><td> </td><td>b</td><td></td></tr></table>") == "a\tb"
+    assert t("<table><tbody><tr><td><table><tr><td>in</td></tr></table></td><td>out</td></tr></tbody></table>") == "in\nout"
+}
+
+test "quoted replies are marked" {
+    assert t("<div>reply</div><blockquote type=\"cite\"><div>first</div><div>second</div></blockquote>") == "reply\n\n> first\n> second"
+    assert t("<blockquote>a<blockquote>b</blockquote>c</blockquote>d") == "> a\n\n> > b\n\n> c\n\nd"
+}
+
+test "pre keeps its lines and its indent" {
+    assert t("<pre>a\n  b\n\n\n\nc  \n</pre>after") == "a\n  b\n\nc\n\nafter"
+    assert t("<p>x</p><pre>\tcode</pre>") == "x\n\n    code"
+}
+
+// ---- links and images ----
+
+test "a link keeps its text and, when it differs, its address" {
+    assert t("<a href=\"https://example.com/a\">Read more</a>") == "Read more <https://example.com/a>"
+    assert t("See <a href='http://example.com/'>the page</a> now.") == "See the page <http://example.com/> now."
+    assert t("<a href=https://example.com/x>bare</a>") == "bare <https://example.com/x>"
+    assert t("<A HREF=\"HTTPS://EXAMPLE.COM/\">Caps</A>") == "Caps <HTTPS://EXAMPLE.COM/>"
+}
+
+test "a link whose text is its address is written once" {
+    assert t("<a href=\"https://example.com/a\">https://example.com/a</a>") == "https://example.com/a"
+    assert t("<a href=\"https://example.com/\">example.com</a>") == "example.com"
+    assert t("<a href=\"https://example.com\"> https://example.com/ </a>") == "https://example.com/"
+    assert t("<ul><li><a href=\"https://example.com/a\">https://example.com/a</a></li></ul>") == "- https://example.com/a"
+}
+
+test "only web addresses are kept" {
+    assert t("<a href=\"mailto:someone@example.com\">Write us</a>") == "Write us"
+    assert t("<a href=\"#top\">Top</a> <a href=\"javascript:void(0)\">x</a> <a>y</a>") == "Top x y"
+    assert t("<a name=\"anchor\">named</a>") == "named"
+}
+
+test "the address is decoded and stays one token" {
+    assert t("<a href=\"https://example.com/?a=1&amp;b=2\">q</a>") == "q <https://example.com/?a=1&b=2>"
+    assert t("<a href=\" https://example.com/a b\n<c> \">q</a>") == "q <https://example.com/a%20b%3Cc%3E>"
+}
+
+test "a link without text leaves nothing" {
+    assert t("a<a href=\"https://example.com/track\"><img src=\"p.gif\"></a>b") == "ab"
+    assert t("<a href=\"https://example.com/\">  </a>") == ""
+}
+
+test "a link that is not closed ends at the next link or at the end" {
+    assert t("<a href=\"https://example.com/1\">one <a href=\"https://example.com/2\">two</a>") == "one <https://example.com/1> two <https://example.com/2>"
+    assert t("<a href=\"https://example.com/1\">one") == "one <https://example.com/1>"
+    assert t("<a href=\"https://example.com/1\"><div>one</div><div>two</div></a>") == "one\ntwo <https://example.com/1>"
+}
+
+test "links can be left out" {
+    assert to_text_with("<a href=\"https://example.com/a\">Read more</a>", links: false) == "Read more"
+}
+
+test "an image gives its alt text" {
+    assert t("<img src=\"logo.png\" alt=\"Acme logo\">") == "Acme logo"
+    assert t("Hello<img alt=\"wave\">there") == "Hello wave there"
+    assert t("a<img src=\"spacer.gif\" alt=\"\">b<img src=x>c") == "abc"
+    assert t("<a href=\"https://example.com/shop\"><img alt=\"Shop &amp; save\"></a>") == "Shop & save <https://example.com/shop>"
+    assert t("<img alt = 'a > b' src=x>") == "a > b"
+}
+
+// ---- characters ----
+
+test "named and numeric character references are decoded" {
+    assert t("Tom &amp; Jerry &lt;3 &quot;cheese&quot; &gt; all") == "Tom & Jerry <3 \"cheese\" > all"
+    assert t("caf&eacute; &#233; &#xE9; &#xe9;") == "café é é é"
+    assert t("&euro;5 &copy; &hellip; &mdash; &#128512;") == "€5 © … — 😀"
+    assert t("a&nbsp;b&#160;c&#xA0;d") == "a b c d"
+    assert t("AT&T and &unknown; stay") == "AT&T and &unknown; stay"
+    assert t("&lt;script&gt;alert(1)&lt;/script&gt;") == "<script>alert(1)</script>"
+}
+
+test "invisible preview padding is removed" {
+    let pad = "<div style=\"display:none\">Your order shipped&zwnj;&nbsp;&#847;&zwnj;&nbsp;&#847;&shy;&#8203;&#65279;&#10240;&nbsp;&nbsp;&nbsp;</div><p>Hello</p>"
+    assert t(pad) == "Your order shipped\n\nHello"
+    assert t("a\u{200B}b\u{00AD}c\u{034F}d\u{2800}e\u{FEFF}f\u{2060}g") == "abcdefg"
+    assert t("a\u{00A0}\u{00A0}\u{00A0}\u{2007}\u{202F}b") == "a b"
+    assert t("<p>\u{00A0}\u{200C}\u{00A0}\u{200C}\u{00A0}</p>") == ""
+    assert t("x\u{202E}y\u{E0041}\u{E007F}z") == "xyz"
+}
+
+test "joiners stay where they shape the text" {
+    assert t("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}") == "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    assert t("a\u{200D}b\u{200C}c") == "abc"
+    assert t("\u{0645}\u{06CC}\u{200C}\u{062E}") == "\u{0645}\u{06CC}\u{200C}\u{062E}"
+}
+
+test "text that is not ASCII passes through" {
+    assert t("<p>Árvíztűrő tükörfúrógép</p><p>日本語 текст</p>") == "Árvíztűrő tükörfúrógép\n\n日本語 текст"
+}
+
+// ---- broken markup ----
+
+test "unclosed tags do not lose text" {
+    assert t("<div><p>a<p>b<div>c") == "a\n\nb\nc"
+    assert t("<b>bold <i>both</b> italic") == "bold both italic"
+    assert t("</div></p>text</nothing>") == "text"
+}
+
+test "a less-than sign that starts no tag is text" {
+    assert t("1 < 2 and 3<4 but a <= b") == "1 < 2 and 3<4 but a <= b"
+    assert t("x <> y << z") == "x <> y << z"
+    assert t("<3 you") == "<3 you"
+    assert t("</>a</ b>c") == "ac"
+}
+
+test "a greater-than sign inside a quoted attribute does not end the tag" {
+    assert t("<a href=\"https://example.com/?q=a>b\" title='x > y'>go</a>") == "go <https://example.com/?q=a%3Eb>"
+    assert t("<div data-x=\"1 > 0\" class='a>b'>in</div>out") == "in\nout"
+    assert t("<img alt=\"a\" title=\">\" src=x>after") == "a after"
+}
+
+test "a quote that never closes ends at the tag" {
+    assert t("<div class=\"x>in</div>out") == "in\nout"
+    assert t("<a href='https://example.com/x>go</a> on") == "go <https://example.com/x> on"
+}
+
+test "truncated input keeps what came before" {
+    assert t("<p>whole</p><p>half <b") == "whole\n\nhalf"
+    assert t("<p>whole</p><") == "whole"
+    assert t("<p>whole</p></") == "whole"
+    assert t("<p>whole</p><a href=\"https://exa") == "whole"
+    assert t("<p>whole</p><!-") == "whole"
+    assert t("<p>whole</p><!--") == "whole"
+    assert t("<p>whole</p>&am") == "whole\n\n&am"
+    assert t("<p>whole</p>&#") == "whole\n\n&#"
+    assert t("<p>whole</p><scr") == "whole"
+    assert t("<p>whole</p><script") == "whole"
+    assert t("<p>whole</p><script>x</scr") == "whole"
+}
+
+test "bytes that are not UTF-8 are replaced" {
+    assert to_text(b"a\xffb") == "a\u{FFFD}b"
+    assert to_text(b"caf\xe9 au lait") == "caf\u{FFFD} au lait"
+    assert to_text(b"cut \xe2\x82") == "cut \u{FFFD}\u{FFFD}"
+    assert to_text(b"<p>\xc0\xaf \xed\xa0\x80 \xf5</p>ok") == "\u{FFFD}\u{FFFD} \u{FFFD}\u{FFFD}\u{FFFD} \u{FFFD}\n\nok"
+    assert to_text(b"<a href=\"https://example.com/\xff\xfe\">x</a>") == "x <https://example.com/>"
+    assert to_text(b"nul\x00 and \x01control\x7f bytes") == "nul and control bytes"
+}
+
+test "element names are matched in any case and not by prefix" {
+    assert t("<DIV>a</DIV><Div>b</dIV>") == "a\nb"
+    assert t("<divx>a</divx><pp>b</pp><brr>c") == "abc"
+    assert t("<BLOCKQUOTE>q</BLOCKQUOTE>") == "> q"
+    assert t("<figure><img alt=\"chart\"><figcaption>Sales</figcaption></figure>") == "chart\nSales"
+}
+
+// ---- a whole message ----
+
+test "a small newsletter reads well" {
+    let mail = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<title>Weekly digest</title>
+<style type="text/css">
+  body { margin: 0 } .btn > a { color: #fff }
+</style>
+<!--[if mso]><xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml><![endif]-->
+</head>
+<body>
+<div style="display:none;max-height:0">This week: three things&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;</div>
+<table role="presentation" width="100%"><tr><td align="center">
+  <table width="600">
+    <tr><td><img src="https://example.com/logo.png" alt="Acme" width="120"></td></tr>
+    <tr><td><h1>Weekly&nbsp;digest</h1></td></tr>
+    <tr><td>
+      <p>Hi Sam,</p>
+      <p>Here is what happened:</p>
+      <ul>
+        <li>We shipped <a href="https://example.com/r?u=1&amp;t=abc">version 2</a></li>
+        <li>Prices went from 5&euro; to 4&euro;</li>
+      </ul>
+    </td></tr>
+    <tr><td class="btn"><a href="https://example.com/read"><span>Read&nbsp;it</span></a></td></tr>
+    <tr><td style="font-size:11px">&copy; 2026 Acme &middot; <a href="https://example.com/unsub">Unsubscribe</a></td></tr>
+  </table>
+</td></tr></table>
+<img src="https://example.com/open.gif" width="1" height="1" alt="">
+<script>track()</script>
+</body>
+</html>"#
+    let want = "This week: three things\nAcme\n\nWeekly digest\n\nHi Sam,\n\nHere is what happened:\n\n- We shipped version 2 <https://example.com/r?u=1&t=abc>\n- Prices went from 5€ to 4€\nRead it <https://example.com/read>\n© 2026 Acme · Unsubscribe <https://example.com/unsub>"
+    assert t(mail) == want
+}
+
+test "a reply written in Gmail reads well" {
+    let mail = "<div dir=\"ltr\">Sounds good.<div><br></div><div>See you at 10.</div></div><br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">On Mon, Sam &lt;<a href=\"mailto:sam@example.com\">sam@example.com</a>&gt; wrote:<br></div><blockquote class=\"gmail_quote\" style=\"margin:0\"><div>Is Tuesday fine?</div><div><br></div><div>Sam</div></blockquote></div>"
+    let want = "Sounds good.\n\nSee you at 10.\n\nOn Mon, Sam <sam@example.com> wrote:\n\n> Is Tuesday fine?\n\n> Sam"
+    assert t(mail) == want
+}
+
+// ---- speed ----
+
+priv fn repeat(piece: str, times: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(piece.len() * times)
+    for _ in 0..times { b.push_str(piece) }
+    b.into_vec()
+}
+
+priv fn millis_for(html: [u8]) -> u64 {
+    let start = std.perf.now_ns()
+    let text = to_text(html)
+    let took = (std.perf.now_ns() - start) / 1000000
+    assert text.len() <= html.len() * 18 + 64
+    took
+}
+
+// Each of these inputs would take minutes if any step looked back or ahead over the whole
+// input once per tag. The limit is loose on purpose: it tells linear from quadratic, not
+// fast from slow.
+test "pathological input takes linear time" {
+    let limit: u64 = 3000
+    assert millis_for(repeat("<a href=\"x>y", 200000)) < limit
+    assert millis_for(repeat("<a href='x>y", 200000)) < limit
+    assert millis_for(repeat("<", 2000000)) < limit
+    assert millis_for(repeat("<a ", 700000)) < limit
+    assert millis_for(repeat("<a href=\"https://example.com/\">", 80000)) < limit
+    assert millis_for(repeat("<blockquote><ul><li>", 100000)) < limit
+    assert millis_for(repeat("<script></scrip", 150000)) < limit
+    assert millis_for(repeat("<!-", 700000)) < limit
+    assert millis_for(repeat("&", 2000000)) < limit
+    assert millis_for(repeat("&nbsp;&zwnj;", 20000)) < limit
+    assert millis_for(repeat("<br>", 500000)) < limit
+    assert millis_for(repeat("<pre>\t", 300000)) < limit
+}

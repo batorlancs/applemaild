@@ -1,0 +1,17 @@
+#!/bin/sh
+# Builds the scan with a fresh copy of lib/mime and runs it. Arguments go to the program:
+# the first is the folder to scan, ~/Library/Mail/V10 when there is none.
+#
+# Blood takes a path dependency only from a workspace whose members are real folders inside
+# it, and this repository has no workspace file at its root. So the library is copied into
+# vendor/ (not tracked), and workspace.blood here names this package and that copy.
+set -eu
+cd "$(dirname "$0")"
+PATH="$HOME/.blood/bin:$PATH"
+mkdir -p vendor out
+rsync -a --delete --exclude .blood --exclude '*_tests.blood' --exclude tools ../../lib/mime/ vendor/mime/
+blood build mimescan.main -o out/mime-scan
+status=0
+./out/mime-scan "$@" || status=$?
+echo "exit code $status  (0: every file parsed without a trap; 101: a trap)"
+exit "$status"

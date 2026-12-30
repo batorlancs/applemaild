@@ -1,0 +1,436 @@
+namespace mimescan
+
+// Walks an Apple Mail store, parses every .emlx and .partial.emlx with `mime`, and prints
+// counts and timings. It never prints a subject, an address, a file name or body text, and it
+// only reads. A trap anywhere ends the program with exit code 101, so a full run that ends
+// with exit code 0 parsed every file without one.
+
+struct Totals {
+    files: u64
+    partial_files: u64
+    unreadable: u64
+    not_emlx: u64
+    file_bytes: u64
+    message_bytes: u64
+    read_ns: u64
+    parse_ns: u64
+    small_bytes: u64
+    small_ns: u64
+    small_files: u64
+    largest: u64
+    slowest_ns: u64
+    decode_ns: u64
+    parts: u64
+    leaves: u64
+    deepest: u64
+    with_text: u64
+    with_html: u64
+    with_neither: u64
+    nothing_at_all: u64
+    no_date: u64
+    no_message_id: u64
+    no_from: u64
+    cut_parts: u64
+    cut_messages: u64
+    cut_folder_exists: u64
+    cut_folder_missing: u64
+    cut_len_is_file_size: u64
+    cut_len_is_encoded_size: u64
+    cut_len_is_neither: u64
+    cut_size_exact: u64
+    cut_size_close: u64
+    cut_size_off: u64
+    cut_folder_empty: u64
+    folders: u64
+    folders_match_cut: u64
+    folders_match_kept: u64
+    folders_match_nothing: u64
+    forwarded: u64
+    forwarded_cut: u64
+    cut_inside_forwarded: u64
+    cut_inside_forwarded_exists: u64
+    attachments: u64
+    named_attachments: u64
+    bodies: u64
+    body_bytes: u64
+    bodies_no_charset: u64
+    bodies_unknown_charset: u64
+    bodies_not_valid: u64
+    bodies_not_valid_utf8: u64
+    bodies_replaced: u64
+}
+
+/// Two messages of this store are 4.2 GB and 0.5 GB, more than half of all its bytes. A speed
+/// over everything says how fast a boundary is found in a huge attachment; the speed over
+/// messages below this size says how fast ordinary mail is parsed.
+const SMALL: u64 = 1048576
+
+fn seconds(ns: u64) -> str {
+    let ms = ns / 1_000_000
+    let frac = ms % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${ms / 1000}.${pad}${frac}"
+}
+
+fn megabytes(bytes: u64) -> str {
+    let tenths = bytes / 104_858
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn rate(bytes: u64, ns: u64) -> str {
+    if ns == 0 { return "-" }
+    // MB per second, from bytes and nanoseconds without overflow for any store size.
+    let per_second = (bytes / 1024) * 1_000_000 / (ns / 1000 + 1)
+    "${per_second / 1024}"
+}
+
+/// "123.partial.emlx" and "123.emlx" both belong to row 123.
+fn rowid_of(name: str) -> str {
+    let b: [u8] = name
+    let end = std.bytes.find_byte(b, 0, b.len(), '.')
+    std.text.from_utf8_lossy(b[0..end])
+}
+
+fn contains_replacement(text: str) -> bool {
+    let b: [u8] = text
+    std.bytes.find(b, 0, b.len(), [0xEF, 0xBF, 0xBD]) < b.len()
+}
+
+/// Decodes one shown body and counts how it went.
+fn check_body(src: [u8], p: mime.Part, mut t: Totals) {
+    let bytes = mime.body_bytes(src, p)
+    t.bodies += 1
+    t.body_bytes += bytes.len()
+    if p.charset.len() == 0 {
+        t.bodies_no_charset += 1
+    } else if !mime.charset_known(p.charset) {
+        t.bodies_unknown_charset += 1
+    }
+    if !mime.text_fits(bytes, p.charset) {
+        t.bodies_not_valid += 1
+        if p.charset == "utf-8" { t.bodies_not_valid_utf8 += 1 }
+    }
+    let had = std.bytes.find(bytes, 0, bytes.len(), [0xEF, 0xBF, 0xBD]) < bytes.len()
+    let text = mime.decode_text(bytes, p.charset)
+    if !had && contains_replacement(text) { t.bodies_replaced += 1 }
+}
+
+/// Appends a tab, then the length and Adler-32 of `bytes`: enough for compare.py to tell
+/// whether Python made the same bytes, without the bytes leaving this program.
+fn push_sum(bytes: [u8], mut shapes: std.bytes.Bytes) {
+    shapes.push_byte('\t')
+    shapes.push_u64(bytes.len())
+    shapes.push_byte(':')
+    shapes.push_u64(std.compress.deflate.adler32(bytes).to_u64())
+}
+
+/// `push_sum` of text with its spaces, tabs and line ends taken out.
+fn push_text_sum(text: str, mut shapes: std.bytes.Bytes) {
+    let b: [u8] = text
+    let kept = std.bytes.Bytes.with_capacity(b.len())
+    for c in b {
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { kept.push_byte(c) }
+    }
+    push_sum(kept.view_of(), mut shapes)
+}
+
+/// One line for compare.py: the file's name, sums of what was read from the headers and of
+/// the shown text, then number, kind ("!" marks a cut-out part) and a sum of the decoded
+/// body for every part. Structure and sums only, nothing of the content.
+fn push_shape(src: [u8], name: str, m: mime.Message, mut shapes: std.bytes.Bytes) {
+    shapes.push_str(name)
+    shapes.push_byte('\t')
+    shapes.push_i64(m.date)
+    push_text_sum(m.subject, mut shapes)
+    push_text_sum(m.message_id, mut shapes)
+    shapes.push_byte('\t')
+    shapes.push_u64(m.from.len())
+    if m.from.len() > 0 {
+        push_text_sum(m.from[0].address, mut shapes)
+        push_text_sum(m.from[0].name, mut shapes)
+    } else {
+        shapes.push_str("\t-\t-")
+    }
+    shapes.push_byte('\t')
+    shapes.push_u64(m.to.len())
+    shapes.push_byte('\t')
+    shapes.push_u64(m.cc.len())
+    for shown in [mime.text_part(m), mime.html_part(m)] {
+        if shown is .Some(i) {
+            shapes.push_byte('\t')
+            shapes.push_str(m.parts[i].number)
+            push_text_sum(mime.body_text(src, m.parts[i]), mut shapes)
+        } else {
+            shapes.push_str("\t-\t-")
+        }
+    }
+    for p in m.parts {
+        shapes.push_byte('\t')
+        shapes.push_str(p.number)
+        shapes.push_byte(' ')
+        shapes.push_str(p.kind)
+        if p.cut_out { shapes.push_byte('!') }
+        if p.multipart {
+            shapes.push_str("\t-")
+        } else {
+            push_sum(mime.body_bytes(src, p), mut shapes)
+        }
+    }
+    shapes.push_byte('\n')
+}
+
+/// What X-Apple-Content-Length counts: compares it with the size of the file that Mail keeps
+/// in the part's folder.
+fn check_cut_len(folder: str, p: mime.Part, mut t: Totals) needs { std.sys.Fs } {
+    let cut_len = p.cut_len
+    let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind != std.sys.FileKind.File || e.name.starts_with(".") { continue }
+        let size = try { std.sys.Fs.lstat(std.path.join(folder, e.name))?.len } catch { std.sys.IoError { .. } => return }
+        // Base64 makes 4 bytes of 3 and adds a line end every 76: 1.33 to 1.39 times the size.
+        if cut_len == size {
+            t.cut_len_is_file_size += 1
+        } else if cut_len * 100 >= size * 133 && cut_len * 100 <= size * 139 + 400 {
+            t.cut_len_is_encoded_size += 1
+        } else {
+            t.cut_len_is_neither += 1
+        }
+        // How near mime.cut_size comes to the real size.
+        let guess = mime.cut_size(p)
+        let off = if guess > size { guess - size } else { size - guess }
+        if off <= 2 {
+            t.cut_size_exact += 1
+        } else if off * 100 <= size {
+            t.cut_size_close += 1
+        } else {
+            t.cut_size_off += 1
+        }
+        return
+    }
+    t.cut_folder_empty += 1
+}
+
+fn scan_message(src: [u8], name: str, attachments_dir: str, folders: Vec<str>, want_shapes: bool, mut shapes: std.bytes.Bytes, mut t: Totals) needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let m = mime.parse(src)
+    let t1 = std.perf.now_ns()
+    if want_shapes { push_shape(src, name, m, mut shapes) }
+    t.parse_ns += t1 - t0
+    t.message_bytes += src.len()
+    if src.len() < SMALL {
+        t.small_bytes += src.len()
+        t.small_ns += t1 - t0
+        t.small_files += 1
+    }
+    if src.len() > t.largest { t.largest = src.len() }
+    if t1 - t0 > t.slowest_ns { t.slowest_ns = t1 - t0 }
+    t.parts += m.parts.len()
+    if m.date == 0 { t.no_date += 1 }
+    if m.message_id.len() == 0 { t.no_message_id += 1 }
+    if m.from.len() == 0 { t.no_from += 1 }
+
+    let cut_here: u64 = 0
+    let any_body = false
+    let forwarded_depth: u64 = 999
+    for p in m.parts {
+        let depth = p.depth.to_u64()
+        if depth > t.deepest { t.deepest = depth }
+        if depth <= forwarded_depth { forwarded_depth = 999 }
+        if !p.multipart {
+            t.leaves += 1
+            if p.body_to > p.body_from { any_body = true }
+        }
+        if p.kind == "message/rfc822" {
+            t.forwarded += 1
+            if p.cut_out { t.forwarded_cut += 1 }
+            if forwarded_depth == 999 { forwarded_depth = depth }
+        }
+        if p.cut_out {
+            cut_here += 1
+            let exists = folders.contains(p.number)
+            if exists {
+                t.cut_folder_exists += 1
+                if !want_shapes { check_cut_len(std.path.join(attachments_dir, p.number), p, mut t) }
+            } else {
+                t.cut_folder_missing += 1
+            }
+            if forwarded_depth != 999 && depth > forwarded_depth {
+                t.cut_inside_forwarded += 1
+                if exists { t.cut_inside_forwarded_exists += 1 }
+            }
+        }
+    }
+    t.cut_parts += cut_here
+    if cut_here > 0 { t.cut_messages += 1 }
+    if !any_body && cut_here == 0 { t.nothing_at_all += 1 }
+
+    // Every folder Mail made for this message must be the number of one of its parts.
+    for folder in folders {
+        t.folders += 1
+        let found: u64 = 0
+        for p in m.parts {
+            if !p.multipart && p.number == folder {
+                found = if p.cut_out { 2 } else { 1 }
+                break
+            }
+        }
+        if found == 2 {
+            t.folders_match_cut += 1
+        } else if found == 1 {
+            t.folders_match_kept += 1
+        } else {
+            t.folders_match_nothing += 1
+        }
+    }
+
+    let text = mime.text_part(m)
+    let html = mime.html_part(m)
+    if text.is_some() { t.with_text += 1 }
+    if html.is_some() { t.with_html += 1 }
+    if text.is_none() && html.is_none() { t.with_neither += 1 }
+    let files = mime.attachments(m)
+    t.attachments += files.len()
+    for i in files {
+        if m.parts[i].name.len() > 0 { t.named_attachments += 1 }
+    }
+
+    let t2 = std.perf.now_ns()
+    if text is .Some(i) { check_body(src, m.parts[i], mut t) }
+    if html is .Some(i) { check_body(src, m.parts[i], mut t) }
+    t.decode_ns += std.perf.now_ns() - t2
+}
+
+/// The names of the folders in `dir`, or none when it cannot be listed.
+fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir { out.push(e.name.clone()) }
+    }
+    out
+}
+
+fn scan_messages_dir(dir: str, mut data: std.bytes.Bytes, want_shapes: bool, mut shapes: std.bytes.Bytes, mut t: Totals) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    // Attachments is beside Messages: <d>/Attachments/<rowid>/<part number>/<file>.
+    let parent = std.path.parent(dir) ?? ""
+    let attachments_dir = std.path.join(parent, "Attachments")
+    let with_folders = folders_in(attachments_dir)
+    for e in entries {
+        if e.kind != std.sys.FileKind.File || !e.name.ends_with(".emlx") { continue }
+        let path = std.path.join(dir, e.name)
+        let t0 = std.perf.now_ns()
+        data.clear()
+        let ok = try { std.sys.Fs.read_into(path, mut data)?; true } catch { std.sys.IoError { .. } => false }
+        t.read_ns += std.perf.now_ns() - t0
+        if !ok {
+            t.unreadable += 1
+            continue
+        }
+        t.files += 1
+        if e.name.ends_with(".partial.emlx") { t.partial_files += 1 }
+        t.file_bytes += data.len()
+        let file = data.view_of()
+        let .Some(range) = mime.emlx_message(file) else {
+            t.not_emlx += 1
+            continue
+        }
+        let rowid = rowid_of(e.name)
+        let folders: Vec<str> = if with_folders.contains(rowid) { folders_in(std.path.join(attachments_dir, rowid)) } else { [] }
+        scan_message(file[range.0..range.1], e.name, std.path.join(attachments_dir, rowid), folders, want_shapes, mut shapes, mut t)
+    }
+}
+
+fn walk(dir: str, depth: u64, mut data: std.bytes.Bytes, want_shapes: bool, mut shapes: std.bytes.Bytes, mut t: Totals) needs { std.sys.Fs } {
+    if depth > 40 { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir { continue }
+        let path = std.path.join(dir, e.name)
+        if e.name == "Messages" {
+            scan_messages_dir(path, mut data, want_shapes, mut shapes, mut t)
+        } else if e.name != "Attachments" {
+            walk(path, depth + 1, mut data, want_shapes, mut shapes, mut t)
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0].clone() } else { std.path.join(std.sys.Env.var("HOME") ?? ".", "Library/Mail/V10") }
+        let t = Totals {
+            files: 0, partial_files: 0, unreadable: 0, not_emlx: 0, file_bytes: 0, message_bytes: 0,
+            read_ns: 0, parse_ns: 0, small_bytes: 0, small_ns: 0, small_files: 0, largest: 0, slowest_ns: 0, decode_ns: 0, parts: 0, leaves: 0, deepest: 0, with_text: 0,
+            with_html: 0, with_neither: 0, nothing_at_all: 0, no_date: 0, no_message_id: 0, no_from: 0,
+            cut_parts: 0, cut_messages: 0, cut_folder_exists: 0, cut_folder_missing: 0, cut_len_is_file_size: 0,
+            cut_len_is_encoded_size: 0, cut_len_is_neither: 0, cut_size_exact: 0, cut_size_close: 0,
+            cut_size_off: 0, cut_folder_empty: 0, folders: 0,
+            folders_match_cut: 0, folders_match_kept: 0, folders_match_nothing: 0, forwarded: 0,
+            forwarded_cut: 0, cut_inside_forwarded: 0, cut_inside_forwarded_exists: 0, attachments: 0,
+            named_attachments: 0, bodies: 0, body_bytes: 0, bodies_no_charset: 0,
+            bodies_unknown_charset: 0, bodies_not_valid: 0, bodies_not_valid_utf8: 0, bodies_replaced: 0,
+        }
+        let data = std.bytes.Bytes.with_capacity(1 << 20)
+        let started = std.perf.now_ns()
+        // "shapes" as the second argument prints one line of structure and sums for each
+        // file and no counts: compare.py reads it.
+        let want_shapes = args.len() > 1 && args[1] == "shapes"
+        let shapes = std.bytes.Bytes.new()
+        walk(root, 0, mut data, want_shapes, mut shapes, mut t)
+        let total_ns = std.perf.now_ns() - started
+        if want_shapes {
+            std.sys.Stdio.write_out(shapes.view_of())?
+            return
+        }
+
+        let out = ""
+        out.push("files                          ${t.files}  (${t.partial_files} partial, ${t.files - t.partial_files} whole)\n")
+        out.push("unreadable                     ${t.unreadable}\n")
+        out.push("without a byte count line      ${t.not_emlx}\n")
+        out.push("bytes on disk                  ${t.file_bytes}  (${megabytes(t.file_bytes)} MB)\n")
+        out.push("bytes of message               ${t.message_bytes}  (${megabytes(t.message_bytes)} MB)\n")
+        out.push("seconds in all                 ${seconds(total_ns)}  (walk, read, parse, decode)\n")
+        out.push("seconds reading files          ${seconds(t.read_ns)}\n")
+        out.push("seconds in parse               ${seconds(t.parse_ns)}\n")
+        out.push("parse MB per second            ${rate(t.message_bytes, t.parse_ns)}  (all messages; the largest is ${megabytes(t.largest)} MB)\n")
+        out.push("parse MB per second, under 1MB ${rate(t.small_bytes, t.small_ns)}  (${t.small_files} messages, ${megabytes(t.small_bytes)} MB, ${seconds(t.small_ns)} s)\n")
+        out.push("parse microseconds per message ${t.parse_ns / 1000 / std.num.max(t.files, 1)}  (mean; the slowest took ${t.slowest_ns / 1000})\n")
+        out.push("seconds decoding shown bodies  ${seconds(t.decode_ns)}\n")
+        out.push("decode MB per second           ${rate(t.body_bytes, t.decode_ns)}  (${megabytes(t.body_bytes)} MB of decoded text)\n")
+        out.push("\n")
+        out.push("parts                          ${t.parts}  (${t.leaves} leaves, deepest ${t.deepest})\n")
+        out.push("messages with a text part      ${t.with_text}\n")
+        out.push("messages with an html part     ${t.with_html}\n")
+        out.push("messages with neither          ${t.with_neither}\n")
+        out.push("messages with no body at all   ${t.nothing_at_all}  (no part has a body, none is cut out)\n")
+        out.push("messages without a date        ${t.no_date}\n")
+        out.push("messages without a message id  ${t.no_message_id}\n")
+        out.push("messages without a sender      ${t.no_from}\n")
+        out.push("attachments                    ${t.attachments}  (${t.named_attachments} with a name)\n")
+        out.push("\n")
+        out.push("parts cut out                  ${t.cut_parts}  (in ${t.cut_messages} messages)\n")
+        out.push("  folder exists                ${t.cut_folder_exists}\n")
+        out.push("    its file is as long as X-Apple-Content-Length says  ${t.cut_len_is_file_size}\n")
+        out.push("    the header is the base64 length of the file         ${t.cut_len_is_encoded_size}\n")
+        out.push("    neither                                             ${t.cut_len_is_neither}\n")
+        out.push("    the folder holds no file                            ${t.cut_folder_empty}\n")
+        out.push("    mime.cut_size is the file size to 2 bytes           ${t.cut_size_exact}\n")
+        out.push("    mime.cut_size is within 1% of it                    ${t.cut_size_close}\n")
+        out.push("    mime.cut_size is further off                        ${t.cut_size_off}\n")
+        out.push("  folder missing               ${t.cut_folder_missing}\n")
+        out.push("attachment folders on disk     ${t.folders}\n")
+        out.push("  number of a cut-out part     ${t.folders_match_cut}\n")
+        out.push("  number of a part still there ${t.folders_match_kept}\n")
+        out.push("  number of no part            ${t.folders_match_nothing}\n")
+        out.push("forwarded messages             ${t.forwarded}  (${t.forwarded_cut} cut out whole)\n")
+        out.push("  cut-out parts inside one     ${t.cut_inside_forwarded}  (${t.cut_inside_forwarded_exists} with a folder)\n")
+        out.push("\n")
+        out.push("shown bodies decoded           ${t.bodies}\n")
+        out.push("  no charset named             ${t.bodies_no_charset}\n")
+        out.push("  charset not known            ${t.bodies_unknown_charset}\n")
+        out.push("  not valid in their charset   ${t.bodies_not_valid}  (${t.bodies_not_valid_utf8} of them utf-8)\n")
+        out.push("  decoded with U+FFFD added    ${t.bodies_replaced}\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}

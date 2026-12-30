@@ -1,0 +1,728 @@
+namespace applemaild
+
+// Ranked search, written here. It answers "which mail is meant", best first, where the
+// full-text index of SQLite answers "which mail has all these words", newest first.
+//
+// It is one inverted index in memory: every distinct word of all mail in one packed list, and
+// for each word its messages with a ready-made score of 0 to 255. A query word is looked up as
+// it is, then as another form, as a part of a longer word and with a typing mistake, each worth
+// less than the one before. All of those run over the packed word list, never over the mail,
+// which is why they cost about a millisecond.
+
+/// One message as the index wants it. `day` is its date in days since 1970.
+pub struct Doc {
+    row: i64
+    day: u32
+    subject: str
+    people: str
+    files: str
+    text: str
+}
+
+pub struct FindIndex {
+    rows: Vec<i64>
+    days: Vec<u32>
+    /// Every word, folded, each closed by a zero byte, and where each starts.
+    blob: Vec<u8>
+    word_at: Vec<u32>
+    /// Which letters a word has, one bit each: a cheap first test for likeness.
+    letters: Vec<u32>
+    /// Which pairs of neighbouring letters a word has, as 64 bits. A word that holds another one
+    /// has all its pairs, and few other words do.
+    pairs: Vec<u64>
+    /// For each pair of letters, the words that have it, ascending: `with_pair[pair_from[p]..]`.
+    pair_from: Vec<u32>
+    with_pair: Vec<u32>
+    from: Vec<u32>
+    /// Message number << 8 | score of the word in that message.
+    posts: Vec<u32>
+    exact: Map<u64, u32>
+    /// Words by the hash of their loose form (`loose`), sorted by hash.
+    loose_hash: Vec<u64>
+    loose_word: Vec<u32>
+}
+
+/// Longer runs of letters are encoded data, not words.
+const LONGEST: u64 = 40
+
+/// What a word is worth by where it stands.
+const W_SUBJECT: f32 = 3.0
+const W_PEOPLE: f32 = 2.5
+const W_FILES: f32 = 2.5
+const W_TEXT: f32 = 1.0
+const W_QUOTED: f32 = 0.3
+const K1: f32 = 1.2
+/// The share of a word's worth that a message gets for having it at all, however long it is.
+const HAVING: f32 = 0.15
+
+/// The words of folded text: where each starts and ends.
+pub fn each_word(t: [u8], f: |u64, u64| -> ()) {
+    let n = t.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let inside = false
+    while i < n {
+        let b = t[i]
+        let step: u64 = 1
+        let word = false
+        if b < 128 {
+            word = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z')
+        } else if b == 194 { step = 2 }
+        else if b == 226 && i + 1 < n && t[i + 1] <= 175 { step = 3 }
+        else if b == 227 && i + 1 < n && t[i + 1] == 128 { step = 3 }
+        else if b >= 240 { step = 4 }
+        else { word = true; step = if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 } }
+        if word {
+            if !inside { start = i; inside = true }
+        } else if inside {
+            f(start, i)
+            inside = false
+        }
+        i += step
+    }
+    if inside { f(start, n) }
+}
+
+@overflow(wrap)
+fn word_hash(w: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in w { h = (h ^ b.to_u64()) * 1099511628211 }
+    h ^ (h >> 29)
+}
+
+/// A word with the spellings that mean the same taken together: `ae`, `oe`, `ue` as the plain
+/// vowel (an umlaut is folded to that already) and a doubled letter as one (`ß` folds to `s`).
+pub fn loose(w: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.len())
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w[i]
+        if b == 'e' && i > 0 && (w[i - 1] == 'a' || w[i - 1] == 'o' || w[i - 1] == 'u') && !(i > 1 && (w[i - 2] == 'a' || w[i - 2] == 'e' || w[i - 2] == 'q')) {
+            i += 1
+            continue
+        }
+        if out.len() > 0 && out[out.len() - 1] == b && !(b >= '0' && b <= '9') { i += 1; continue }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+fn letters_of(w: [u8]) -> u32 {
+    let m: u32 = 0
+    for b in w {
+        let bit: u32 = if b >= 'a' && b <= 'z' { (b - 'a').to_u32() } else if b >= '0' && b <= '9' { 26 + ((b - '0') / 2).to_u32() } else { 31 }
+        m = m | (1u32 << bit)
+    }
+    m
+}
+
+const PAIRS: u64 = 1369
+
+/// The number of one letter in a pair: letters, digits, and one for everything else.
+fn letter(b: u8) -> u64 {
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u64() }
+    if b >= '0' && b <= '9' { return 26 + (b - '0').to_u64() }
+    36
+}
+
+/// Lists the words by the pairs of letters they have.
+fn list_pairs(blob: Vec<u8>, word_at: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let count: Vec<u32> = Vec.filled<u32>(PAIRS + 1, 0)
+    // The word that was last put under a pair, so a pair that is there twice counts once.
+    let last: Vec<u32> = Vec.filled<u32>(PAIRS, NONE)
+    let bytes = blob.view_of()
+    let n = word_at.len()
+    for id in 0..n {
+        let i = word_at[id].to_u64() + 1
+        while bytes[i] != 0 {
+            let p = letter(bytes[i - 1]) * 37 + letter(bytes[i])
+            if last[p] != id.to_u32() { last[p] = id.to_u32(); count[p + 1] += 1 }
+            i += 1
+        }
+    }
+    for p in 0..PAIRS { count[p + 1] += count[p]; last[p] = NONE }
+    let next = count.clone()
+    let out: Vec<u32> = Vec.filled<u32>(count[PAIRS].to_u64(), 0)
+    for id in 0..n {
+        let i = word_at[id].to_u64() + 1
+        while bytes[i] != 0 {
+            let p = letter(bytes[i - 1]) * 37 + letter(bytes[i])
+            if last[p] != id.to_u32() { last[p] = id.to_u32(); out[next[p].to_u64()] = id.to_u32(); next[p] += 1 }
+            i += 1
+        }
+    }
+    (move count, move out)
+}
+
+fn pairs_of(w: [u8]) -> u64 {
+    let m: u64 = 0
+    for i in 1..w.len() {
+        m = m | (1u64 << ((w[i - 1].to_u64() * 37 + w[i].to_u64() * 11) & 63))
+    }
+    m
+}
+
+/// What one worker makes of a run of messages.
+struct Piece {
+    blob: Vec<u8>
+    word_at: Vec<u32>
+    hash: Vec<u64>
+    /// Local word number, and message number << 8 | score.
+    word: Vec<u32>
+    post: Vec<u32>
+}
+
+struct Weigh {
+    seen: Map<u64, u32>
+    blob: Vec<u8>
+    word_at: Vec<u32>
+    hash: Vec<u64>
+    /// Weight of each word in the message at hand, and which words those are.
+    weight: Vec<f32>
+    touched: Vec<u32>
+}
+
+fn Weigh.add(mut w: Weigh, t: [u8], each: f32) -> u64 {
+    let n: u64 = 0
+    each_word(t, { a, b =>
+        n += 1
+        if b - a <= LONGEST {
+            let h = word_hash(t[a..b])
+            let id = if w.seen.get_view(h) is .Some(found) { found } else {
+                let fresh = w.word_at.len().to_u32()
+                w.seen.insert(h, fresh)
+                w.word_at.push(w.blob.len().to_u32())
+                for k in a..b { w.blob.push(t[k]) }
+                w.blob.push(0)
+                w.hash.push(h)
+                w.weight.push(0.0)
+                fresh
+            }
+            if w.weight[id.to_u64()] == 0.0 { w.touched.push(id) }
+            w.weight[id.to_u64()] += each
+        }
+    })
+    n
+}
+
+/// Where the quoted part of a message starts: what it answers to, below the writer's own text.
+fn quoted_from(t: [u8]) -> u64 {
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        let end = std.bytes.find_byte(t, i, n, '\n')
+        let line = t[i..end]
+        if line.len() > 0 && i > 0 {
+            if line[0] == '>' { return i }
+            if line.len() > 6 && line.len() < 300 {
+                let last = line[line.len() - 1]
+                if last == ':' && (std.bytes.find(line, 0, line.len(), " wrote:") < line.len() || std.bytes.find(line, 0, line.len(), " schrieb") < line.len() || std.bytes.find(line, 0, line.len(), " irta:") < line.len() || std.bytes.find(line, 0, line.len(), " ezt irta") < line.len()) { return i }
+                if std.bytes.find(line, 0, line.len(), "original message") < line.len() || std.bytes.find(line, 0, line.len(), "ursprungliche nachricht") < line.len() || std.bytes.find(line, 0, line.len(), "eredeti uzenet") < line.len() { return i }
+            }
+        }
+        i = end + 1
+    }
+    n
+}
+
+struct Run {
+    first: u64
+    docs: Vec<Doc>
+}
+
+fn piece_of(run: Run) -> Piece {
+    let w = Weigh { seen: Map.new(), blob: [], word_at: [], hash: [], weight: [], touched: [] }
+    let word: Vec<u32> = []
+    let post: Vec<u32> = []
+    for k in 0..run.docs.len() {
+        let d = run.docs[k]
+        let subject = fold(d.subject)
+        let people = fold(d.people)
+        let files = fold(d.files)
+        let text = fold(d.text)
+        let t: [u8] = text
+        let cut = quoted_from(t)
+        let _ = w.add(subject, W_SUBJECT)
+        let _ = w.add(people, W_PEOPLE)
+        let _ = w.add(files, W_FILES)
+        let own = w.add(t[0..cut], W_TEXT)
+        let quoted = w.add(t[cut..t.len()], W_QUOTED)
+        // A long message has every word more often: that must not make it the better answer.
+        // Past some 3,000 words longer is not worse: a word that is there still counts.
+        let long = std.f32.min(0.4 + 0.6 * (own.to_f32() + 0.3 * quoted.to_f32() + 30.0) / 250.0, 8.0)
+        let at = (run.first + k).to_u32() << 8
+        for id in w.touched {
+            let tf = w.weight[id.to_u64()]
+            w.weight[id.to_u64()] = 0.0
+            let score = std.f32.max(1.0, 255.0 * tf / (tf + K1 * long))
+            word.push(id)
+            post.push(at | score.to_u32())
+        }
+        w.touched.clear()
+    }
+    let Weigh { blob, word_at, hash, .. } = move w
+    Piece { blob, word_at, hash, word, post }
+}
+
+/// The index over `total` messages, handed over in runs by `next` until it gives none.
+pub struct FindBuilder {
+    docs: u64
+    rows: Vec<i64>
+    days: Vec<u32>
+    blob: Vec<u8>
+    word_at: Vec<u32>
+    exact: Map<u64, u32>
+    counts: Vec<u32>
+    word: Vec<Vec<u32>>
+    post: Vec<Vec<u32>>
+}
+
+pub fn FindBuilder.new() -> FindBuilder {
+    FindBuilder { docs: 0, rows: [], days: [], blob: [], word_at: [], exact: Map.new(), counts: [], word: [], post: [] }
+}
+
+/// Takes in more messages, using every core.
+pub fn FindBuilder.add(mut b: FindBuilder, move docs: Vec<Doc>) needs { std.tasks.Tasks } {
+    let runs: Vec<Run> = []
+    let open: Vec<Doc> = []
+    let first = b.docs
+    let each = std.num.max(docs.len() / 40, 64)
+    for d in move docs {
+        b.rows.push(d.row)
+        b.days.push(d.day)
+        b.docs += 1
+        open.push(move d)
+        if open.len() >= each {
+            let n = open.len()
+            runs.push(Run { first, docs: move open })
+            open = []
+            first += n
+        }
+    }
+    if open.len() > 0 { runs.push(Run { first, docs: move open }) }
+    let pieces = std.tasks.par_map(runs.view_of(), { r => piece_of(r) })
+    for p in move pieces {
+        let global: Vec<u32> = Vec.with_capacity(p.hash.len())
+        for k in 0..p.hash.len() {
+            let id = if b.exact.get_view(p.hash[k]) is .Some(found) { found } else {
+                let fresh = b.counts.len().to_u32()
+                b.exact.insert(p.hash[k], fresh)
+                b.counts.push(0)
+                b.word_at.push(b.blob.len().to_u32())
+                let a = p.word_at[k].to_u64()
+                let end = if k + 1 < p.word_at.len() { p.word_at[k + 1].to_u64() } else { p.blob.len() }
+                for c in p.blob.view_of()[a..end] { b.blob.push(c) }
+                fresh
+            }
+            global.push(id)
+        }
+        // The same list, with each word's number here put in place of its number there.
+        let Piece { word, post, .. } = move p
+        for k in 0..word.len() {
+            let id = global[word[k].to_u64()]
+            b.counts[id.to_u64()] += 1
+            word[k] = id
+        }
+        b.word.push(move word)
+        b.post.push(move post)
+    }
+}
+
+pub fn FindBuilder.done(move b: FindBuilder) -> FindIndex {
+    let from: Vec<u32> = Vec.with_capacity(b.counts.len() + 1)
+    let total: u32 = 0
+    for c in b.counts { from.push(total); total += c }
+    from.push(total)
+    let next = from.clone()
+    let posts: Vec<u32> = Vec.filled<u32>(total.to_u64(), 0)
+    for r in 0..b.word.len() {
+        for k in 0..b.word[r].len() {
+            let id = b.word[r][k].to_u64()
+            posts[next[id].to_u64()] = b.post[r][k]
+            next[id] += 1
+        }
+    }
+    let letters: Vec<u32> = Vec.with_capacity(b.counts.len())
+    let pairs: Vec<u64> = Vec.with_capacity(b.counts.len())
+    let by_loose: Vec<(u64, u32)> = Vec.with_capacity(b.counts.len())
+    for k in 0..b.word_at.len() {
+        let a = b.word_at[k].to_u64()
+        let end = (if k + 1 < b.word_at.len() { b.word_at[k + 1].to_u64() } else { b.blob.len() }) - 1
+        let w = b.blob.view_of()[a..end]
+        letters.push(letters_of(w))
+        pairs.push(pairs_of(w))
+        by_loose.push((word_hash(loose(w).view_of()), k.to_u32()))
+    }
+    by_loose.sort_unstable()
+    let (pair_from, with_pair) = list_pairs(b.blob, b.word_at)
+    let FindBuilder { rows, days, blob, word_at, exact, .. } = move b
+    FindIndex { rows, days, blob, word_at, letters, pairs, pair_from, with_pair, from, posts, exact, loose_hash: [p.0 for p in by_loose], loose_word: [p.1 for p in by_loose] }
+}
+
+fn FindIndex.word(x: FindIndex, id: u64) -> [u8] from { x } {
+    let a = x.word_at[id].to_u64()
+    let end = (if id + 1 < x.word_at.len() { x.word_at[id + 1].to_u64() } else { x.blob.len() }) - 1
+    x.blob[a..end]
+}
+
+fn FindIndex.count(x: FindIndex, id: u64) -> u32 {
+    x.from[id + 1] - x.from[id]
+}
+
+/// Which word the byte at `at` of the packed list belongs to.
+fn FindIndex.word_with(x: FindIndex, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = x.word_at.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if x.word_at[mid].to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// How many typing mistakes lie between two words, counting two swapped letters as one.
+/// Gives `most + 1` as soon as it is more than `most`.
+pub fn mistakes(a: [u8], b: [u8], most: u64) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n > m + most || m > n + most || n > 40 || m > 40 { return most + 1 }
+    let before: [u8; 42] = [0; 42]
+    let last: [u8; 42] = [0; 42]
+    let row: [u8; 42] = [0; 42]
+    for j in 0..m + 1 { last[j] = j.to_u8() }
+    for i in 1..n + 1 {
+        row[0] = i.to_u8()
+        let least = i.to_u8()
+        for j in 1..m + 1 {
+            let cost: u8 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            let v = std.num.min(std.num.min(last[j] + 1, row[j - 1] + 1), last[j - 1] + cost)
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { v = std.num.min(v, before[j - 2] + 1) }
+            row[j] = v
+            if v < least { least = v }
+        }
+        if least.to_u64() > most { return most + 1 }
+        before = last
+        last = row
+    }
+    last[m].to_u64()
+}
+
+/// Which ways of matching a search may use, so each can be measured on its own, and the
+/// weights that were set with `bench/find` (its `dev` half).
+@derive(Copy)
+pub struct Ways {
+    forms: bool
+    parts: bool
+    typos: bool
+    /// How much a way of asking counts beside the one that fits best.
+    beside: f32
+    /// How much of the score hangs on having all the words, and how steeply.
+    whole: f32
+    /// How much more a long question that is answered counts than a short one.
+    long: f32
+    /// What a part of a word is worth.
+    part: f32
+}
+
+pub fn all_ways() -> Ways {
+    Ways { forms: true, parts: true, typos: true, beside: 0.35, whole: 0.5, long: 1.0, part: 1.0 }
+}
+
+/// A word of the index that a query word may mean, and how surely.
+@derive(Copy)
+pub struct Meant {
+    word: u32
+    worth: f32
+}
+
+fn add_meant(mut out: Vec<Meant>, word: u64, worth: f32) {
+    for k in 0..out.len() {
+        if out[k].word == word.to_u32() {
+            if out[k].worth < worth { out[k].worth = worth }
+            return
+        }
+    }
+    out.push(Meant { word: word.to_u32(), worth })
+}
+
+fn shared_start(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// One word of a question, made ready for the pass over the word list.
+struct Asked {
+    word: Vec<u8>
+    letters: u32
+    pairs: u64
+    /// The start another ending of the word must share, and the pairs in it; empty for none.
+    start: Vec<u8>
+    start_pairs: u64
+    part: bool
+    /// Mail has the word itself: then a longer word that holds it is worth less.
+    known: bool
+    /// How many typing mistakes to allow.
+    slips: u32
+    sure: Vec<Meant>
+}
+
+/// The words that are certain: as asked, and in another spelling.
+fn FindIndex.asked(x: FindIndex, w: [u8], ways: Ways) -> Asked {
+    let sure: Vec<Meant> = []
+    let seen: u64 = 0
+    if x.exact.get_view(word_hash(w)) is .Some(id) {
+        sure.push(Meant { word: id, worth: 1.0 })
+        seen += x.count(id.to_u64()).to_u64()
+    }
+    let start: Vec<u8> = []
+    if ways.forms {
+        let h = word_hash(loose(w).view_of())
+        let lo: u64 = 0
+        let hi = x.loose_hash.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if x.loose_hash[mid] < h { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < x.loose_hash.len() && x.loose_hash[lo] == h {
+            add_meant(mut sure, x.loose_word[lo].to_u64(), 0.95)
+            seen += x.count(x.loose_word[lo].to_u64()).to_u64()
+            lo += 1
+        }
+        if w.len() >= 4 {
+            let keep = std.num.max(if w.len() >= 7 { w.len() - 3 } else { w.len() - 2 }, 4)
+            for k in 0..std.num.min(keep, w.len()) { start.push(w[k]) }
+        }
+    }
+    // A word nobody writes may be a slip of another one.
+    let slips: u32 = if !ways.typos || w.len() < 4 || seen >= 4 { 0 } else if w.len() >= 8 { 2 } else { 1 }
+    let word: Vec<u8> = [c for c in w]
+    Asked { word, letters: letters_of(w), pairs: pairs_of(w), start_pairs: pairs_of(start.view_of()), start, part: ways.parts && w.len() >= 3, known: seen >= 4, slips, sure }
+}
+
+/// What a longer word is worth when the question has a part of it.
+fn part_worth(w: [u8], other: [u8]) -> f32 {
+    let at = std.bytes.find(other, 0, other.len(), w)
+    if at >= other.len() { return 0.0 }
+    let place: f32 = if at == 0 { 0.75 } else if w.len() >= 5 { 0.65 } else { 0.35 }
+    place * (0.5 + 0.5 * w.len().to_f32() / other.len().to_f32())
+}
+
+fn form_worth(w: [u8], other: [u8]) -> f32 {
+    let same = shared_start(w, other)
+    let ends = (w.len() - same) + (other.len() - same)
+    if other.len() - same <= 4 && ends <= 5 && same * 3 >= w.len() * 2 { return 0.8 - 0.09 * ends.to_f32() }
+    0.0
+}
+
+fn slip_worth(w: [u8], other: [u8], most: u64) -> f32 {
+    if other.len() + most < w.len() || other.len() > w.len() + most { return 0.0 }
+    let off = mistakes(w, other, most)
+    if off == 0 || off > most { return 0.0 }
+    // A first letter is seldom wrong.
+    (if other[0] == w[0] { 1.0 } else { 0.6 }) * (if off == 1 { 0.7 } else { 0.45 })
+}
+
+/// The pairs of letters in `w`, rarest among the words of the index first.
+fn FindIndex.rare_pairs(x: FindIndex, w: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..w.len() {
+        let p = letter(w[i - 1]) * 37 + letter(w[i])
+        if !out.contains(p) { out.push(p) }
+    }
+    out.sort_by_key({ p => x.pair_from[p + 1] - x.pair_from[p] })
+    out
+}
+
+/// The words of the index that `a` may mean, added to `out`. A longer word that holds `a` has
+/// all its pairs of letters, so the words with its rarest pair are all that need a look. One
+/// slip breaks three pairs at most, so a word one slip away has one of the four rarest.
+fn FindIndex.look_up(x: FindIndex, a: Asked, part: f32, mut out: Vec<Meant>) {
+    let w: [u8] = a.word
+    if w.len() < 2 { return }
+    let inside = if a.known { part * 0.4 } else { part }
+    let sure = out.len()
+    // The start of a word has fewer pairs than the word: what fits the word fits it too.
+    let forms = a.start.len() > 0
+    if a.part || forms {
+        let need = if forms { a.start_pairs } else { a.pairs }
+        let p = x.rare_pairs(if forms { a.start.view_of() } else { w })[0]
+        for k in x.pair_from[p].to_u64()..x.pair_from[p + 1].to_u64() {
+            let id = x.with_pair[k]
+            let has = x.pairs[id.to_u64()]
+            if (has & need) != need { continue }
+            let other = x.word(id.to_u64())
+            let worth: f32 = 0.0
+            if a.part && other.len() > w.len() && (has & a.pairs) == a.pairs { worth = inside * part_worth(w, other) }
+            if forms && other.len() >= a.start.len() && other[0] == w[0] { worth = std.f32.max(worth, form_worth(w, other)) }
+            if worth > 0.0 { out.push(Meant { word: id, worth }) }
+        }
+    }
+    if a.slips > 0 {
+        let rare = x.rare_pairs(w)
+        for r in 0..std.num.min(rare.len(), a.slips.to_u64() * 3 + 1) {
+            for k in x.pair_from[rare[r]].to_u64()..x.pair_from[rare[r] + 1].to_u64() {
+                let id = x.with_pair[k]
+                if (x.letters[id.to_u64()] ^ a.letters).popcount() > a.slips * 2 { continue }
+                let worth = slip_worth(w, x.word(id.to_u64()), a.slips.to_u64())
+                if worth > 0.0 { out.push(Meant { word: id, worth }) }
+            }
+        }
+    }
+    // The same word may have come in more than one way: keep what it is worth most.
+    if out.len() > sure {
+        out.sort_unstable_by({ p, q => if p.word != q.word { p.word.cmp(q.word) } else { (q.worth * 1000.0).to_u32().cmp((p.worth * 1000.0).to_u32()) } })
+        let kept: Vec<Meant> = Vec.with_capacity(out.len())
+        for m in out { if kept.len() == 0 || kept[kept.len() - 1].word != m.word { kept.push(m) } }
+        out = kept
+    }
+}
+
+/// For each word of the question, the words of the index it may mean.
+pub fn FindIndex.meant(x: FindIndex, words: Vec<str>, ways: Ways) -> Vec<Vec<Meant>> {
+    let out: Vec<Vec<Meant>> = []
+    for w in words {
+        let a = x.asked(w, ways)
+        let list = a.sure.clone()
+        if ways.forms || ways.parts || ways.typos { x.look_up(a, ways.part, mut list) }
+        out.push(move list)
+    }
+    out
+}
+
+/// A message found, and how well it fits.
+@derive(Copy)
+pub struct Found {
+    doc: u32
+    score: f32
+}
+
+/// How well each message fits one way of asking, added to `into`: the best way counts in full,
+/// the others a little, so a message that fits two ways of asking comes before one that fits one.
+fn FindIndex.weigh(x: FindIndex, lists: Vec<Vec<Meant>>, which: Vec<u64>, ways: Ways, mut into: Vec<f32>) {
+    let n = x.rows.len()
+    let total: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let covered: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let best: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let touched: Vec<u32> = []
+    let sum: f32 = 0.0
+    for w in which {
+        let meant = lists[w]
+        if meant.len() == 0 { sum += (n.to_f32() + 1.0).ln(); continue }
+        let near: f32 = 0.0
+        for m in meant { near += x.count(m.word.to_u64()).to_f32() * m.worth }
+        near = std.f32.min(near, n.to_f32())
+        let rare = (1.0 + (n.to_f32() - near + 0.5) / (near + 0.5)).ln()
+        sum += rare
+        touched.clear()
+        for m in meant {
+            let id = m.word.to_u64()
+            let each = m.worth * rare * (1.0 - HAVING) / 255.0
+            let having = m.worth * rare * HAVING
+            for p in x.from[id].to_u64()..x.from[id + 1].to_u64() {
+                let post = x.posts[p]
+                let doc = (post >> 8).to_u64()
+                let s = having + (post & 255).to_f32() * each
+                if best[doc] == 0.0 { touched.push(doc.to_u32()) }
+                if s > best[doc] { best[doc] = s }
+            }
+        }
+        for d in touched {
+            let doc = d.to_u64()
+            total[doc] += best[doc]
+            covered[doc] += rare
+            best[doc] = 0.0
+        }
+    }
+    if sum == 0.0 { return }
+    for doc in 0..n {
+        if total[doc] == 0.0 { continue }
+        let share = covered[doc] / sum
+        // Between 0 and 1: how much of the question this message answers. A longer question
+        // that is answered as well says a little more.
+        let score = total[doc] / sum * (1.0 - ways.whole + ways.whole * share * share) * (sum + ways.long).sqrt()
+        let had = into[doc]
+        into[doc] = std.f32.max(had, score) + ways.beside * std.f32.min(had, score)
+    }
+}
+
+/// The messages that fit a question best, best first, at most `most`, of those whose row
+/// `allow` lets through. A question is one or more ways of asking, each a list of words. Also
+/// gives what each word was taken to mean, for `why`.
+pub fn FindIndex.search(x: FindIndex, asks: Vec<Vec<str>>, ways: Ways, most: u64, allow: |i64| -> bool) -> (Vec<Found>, Vec<Vec<Meant>>) {
+    let n = x.rows.len()
+    let fit: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    // A word that is in several ways of asking is looked up once.
+    let words: Vec<str> = []
+    let which: Vec<Vec<u64>> = []
+    for ask in asks {
+        let own: Vec<u64> = []
+        for w in ask {
+            let at: u64 = 0
+            while at < words.len() && words[at] != w { at += 1 }
+            if at == words.len() { words.push(w.clone()) }
+            if !own.contains(at) { own.push(at) }
+        }
+        which.push(move own)
+    }
+    let meant = x.meant(words, ways)
+    for own in which { x.weigh(meant, own, ways, mut fit) }
+    // A score and its message in one number, so sorting numbers sorts the answer.
+    let top: Vec<u64> = []
+    let floor: f32 = 0.0
+    for doc in 0..n {
+        let score = fit[doc]
+        if score <= floor || !allow(x.rows[doc]) { continue }
+        top.push((score.to_bits().to_u64() << 32) | doc)
+        // Keep the list short: cut it down now and then.
+        if top.len() >= most * 4 + 64 {
+            top.sort_unstable()
+            top = [top[k] for k in top.len() - most..top.len()]
+            floor = std.f32.from_bits((top[0] >> 32).to_u32())
+        }
+    }
+    top.sort_unstable()
+    let out: Vec<Found> = []
+    let k = top.len()
+    while k > 0 && out.len() < most {
+        k -= 1
+        out.push(Found { doc: (top[k] & 4294967295).to_u32(), score: std.f32.from_bits((top[k] >> 32).to_u32()) })
+    }
+    (out, meant)
+}
+
+/// The words of a message that made it an answer, one for each word of the question at most.
+pub fn FindIndex.why(x: FindIndex, doc: u32, meant: Vec<Vec<Meant>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in meant {
+        let best: f32 = 0.0
+        let word: u64 = 0
+        for m in list {
+            if m.worth <= best { continue }
+            let lo = x.from[m.word.to_u64()].to_u64()
+            let hi = x.from[m.word.to_u64() + 1].to_u64()
+            let end = hi
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if x.posts[mid] >> 8 < doc { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < end && x.posts[lo] >> 8 == doc { best = m.worth; word = m.word.to_u64() }
+        }
+        if best == 0.0 { continue }
+        let text = std.text.from_utf8_lossy(x.word(word))
+        if !out.contains(text) { out.push(text) }
+    }
+    out
+}
+
+/// The ways of asking in what someone typed: `a b | c` asks for `a b`, and for `c`.
+pub fn ways_of_asking(q: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for part in q.split("|") {
+        let words = search_words(part)
+        if words.len() > 0 { out.push(words) }
+    }
+    out
+}

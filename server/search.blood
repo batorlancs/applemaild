@@ -1,0 +1,198 @@
+namespace applemaild
+
+fn word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 || b == '_'
+}
+
+/// The words of a search, folded: what is in double quotes stays together as one phrase.
+/// A `*` at the end of a word is kept: it asks for words that start that way.
+pub fn search_words(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = fold(q)
+    let cur = std.bytes.Bytes.new()
+    let quoted = false
+    for c in b {
+        if c == '"' {
+            if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur.view_of()).trim()) }
+            cur.clear()
+            quoted = !quoted
+        } else if quoted {
+            cur.push_byte(if word_byte(c) { c } else { ' ' })
+        } else if word_byte(c) || (c == '*' && cur.len() > 0) {
+            cur.push_byte(c)
+        } else {
+            if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur.view_of())) }
+            cur.clear()
+        }
+    }
+    if cur.len() > 0 { out.push(std.text.from_utf8_lossy(cur.view_of()).trim()) }
+    [w.clone() for w in out if w.len() > 0]
+}
+
+/// The same search as SQLite's full-text index wants it. Every word is quoted, so nothing
+/// the user typed can be read as an operator. Empty when there is no word to look for.
+pub fn fts_expression(words: Vec<str>, scope: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for w in words {
+        if out.len() > 0 { out.push_byte(' ') }
+        let prefix = w.ends_with("*")
+        out.push_byte('"')
+        out.push_str(if prefix { w[0..w.len() - 1] } else { w })
+        out.push_byte('"')
+        if prefix { out.push_byte('*') }
+    }
+    if out.len() == 0 { return "" }
+    let all = std.bytes.Bytes.into_str_lossy(move out)
+    if scope == "body" { return "body : (${all})" }
+    all
+}
+
+/// About 200 bytes of `text` around byte `hit`, on one line, with `…` where it was cut.
+fn cut_around(text: str, hit: u64) -> str {
+    let whole: [u8] = text
+    let from = text.floor_char_boundary(if hit > 60 { hit - 60 } else { 0 })
+    let to = text.floor_char_boundary(std.num.min(hit + 140, text.len()))
+    let out = std.bytes.Bytes.new()
+    if from > 0 { out.push_str("…") }
+    let gap = false
+    for c in whole[from..to] {
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            gap = out.len() > 0
+        } else {
+            if gap { out.push_byte(' ') }
+            gap = false
+            out.push_byte(c)
+        }
+    }
+    if to < text.len() { out.push_str("…") }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// A short piece of `text` around the first place one of `words` is found, on one line.
+/// Empty when none is found in the first 64 KB.
+pub fn snippet(text: str, words: Vec<str>) -> str {
+    let whole: [u8] = text
+    let limit = text.floor_char_boundary(std.num.min(text.len(), 65536))
+    // Most words are found as they are, but for the case of their letters: look that way
+    // first, which needs no copy of the text.
+    let head = text[0..limit]
+    let first = limit
+    for w in words {
+        let plain = if w.ends_with("*") { w[0..w.len() - 1] } else { w }
+        if plain.len() == 0 { continue }
+        let at = head.find_fold_from(plain, 0) ?? limit
+        if at < first { first = at }
+    }
+    if first < limit { return cut_around(text, first) }
+    // Not found: an accent is in the way. Folding changes lengths, so search a folded copy
+    // that remembers where each byte came from.
+    let look = whole[0..limit]
+    let folded = std.bytes.Bytes.with_capacity(look.len())
+    let origin: Vec<u32> = Vec.with_capacity(look.len())
+    let i: u64 = 0
+    while i < look.len() {
+        let step = if look[i] < 128 { 1u64 } else if look[i] < 224 { 2u64 } else if look[i] < 240 { 3u64 } else { 4u64 }
+        let end = std.num.min(i + step, look.len())
+        let piece = fold(look[i..end])
+        for _ in 0..piece.len() { origin.push(i.to_u32()) }
+        folded.push_str(piece)
+        i = end
+    }
+    let hay: [u8] = folded.view_of()
+    let best = hay.len()
+    for w in words {
+        let plain: [u8] = if w.ends_with("*") { w[0..w.len() - 1] } else { w }
+        let found = std.bytes.find(hay, 0, hay.len(), plain)
+        if found < best { best = found }
+    }
+    if best == hay.len() || origin.len() == 0 { return "" }
+    cut_around(text, origin[best].to_u64())
+}
+
+/// Reads the text of one message at a time; `raw` is 0 when there is no store to read from.
+pub fn texts_of(store: sqlite3.Db) -> sqlite3.Stmt needs { sqlite3.Lib } {
+    if store.raw == 0 { return sqlite3.Stmt { raw: 0, db: 0 } }
+    store.prepare("SELECT text FROM texts WHERE rowid = ?1") ?? sqlite3.Stmt { raw: 0, db: 0 }
+}
+
+/// The `snippet` of a found message, when one of `words` is in its text.
+pub fn put_snippet(mut o: std.bytes.Bytes, texts: sqlite3.Stmt, row: i64, words: Vec<str>) needs { sqlite3.Lib } {
+    if texts.raw == 0 { return }
+    texts.bind_int(1, row)
+    if (texts.next() ?? false) {
+        let piece = snippet(texts.text(0), words)
+        if piece.len() > 0 { j_str(mut o, "snippet", piece) }
+    }
+    texts.reset()
+}
+
+/// `GET /v1/search` with `in=body` or `in=all`: the full-text index, and for `all` also what
+/// the subject, sender and recipients match in memory, so mail that is not indexed yet is
+/// still found by its subject.
+pub fn search_bodies(mut o: std.bytes.Bytes, store: sqlite3.Db, s: Snapshot, q: [u8], revision: u64) -> u16 needs { sqlite3.Lib } {
+    let scope = if query_value(q, "in") is .Some(w) && w == "body" { "body" } else { "all" }
+    let words = search_words(query_value(q, "q") ?? "")
+    let f = match Filter.parse(s, q, false) {
+        .Ok(f) => f,
+        .Err(what) => return problem(mut o, 404, "not_found", "no such ${what}"),
+    }
+    let hit: Vec<bool> = Vec.filled<bool>(s.len(), false)
+    let hits: Vec<u32> = []
+    let expression = fts_expression(words, scope)
+    if expression.len() > 0 {
+        let found = try {
+            let st = store.prepare("SELECT rowid FROM fts WHERE fts MATCH ?1")?
+            st.bind_text(1, expression)
+            while st.next()? {
+                let row = st.int(0)
+                if row < 0 || row.to_u64() >= s.by_rowid.len() { continue }
+                let at = s.by_rowid[row.to_u64()]
+                if at == NONE || hit[at.to_u64()] || !f.matches(s, at.to_u64()) { continue }
+                hit[at.to_u64()] = true
+                hits.push(at)
+            }
+            st.finalize()
+            true
+        } catch { sqlite3.Error { .. } => false }
+        if !found { return problem(mut o, 503, "index_not_ready", "the search index is not built yet") }
+    }
+    if scope == "all" {
+        if Filter.parse(s, q, true) is .Ok(memory) {
+            if memory.subject_hit.len() > 0 {
+                let any = Filter { scope: "any", ..memory }
+                for i in 0..s.len() {
+                    if !hit[i] && any.matches(s, i) {
+                        hit[i] = true
+                        hits.push(i.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    hits.sort()
+    let limit = list_limit(q)
+    let at = page_start(s, hits.view_of(), false, query_value(q, "before") ?? "")
+    o.push_byte('{')
+    j_num(mut o, "revision", revision)
+    j_num(mut o, "total", hits.len())
+    open(mut o, "messages", '[')
+    let texts = texts_of(store)
+    let brief = is_on(q, "brief")
+    let shown: u64 = 0
+    let last: u64 = 0
+    while at < hits.len() && shown < limit {
+        let i = hits[at].to_u64()
+        o.push_byte('{')
+        put_fields(mut o, s, i, brief)
+        put_snippet(mut o, texts, s.rowid[i], words)
+        close(mut o, '}')
+        shown += 1
+        last = i
+        at += 1
+    }
+    if texts.raw != 0 { texts.finalize() }
+    close(mut o, ']')
+    if at < hits.len() { put_next(mut o, s, last) }
+    close(mut o, '}')
+    200
+}

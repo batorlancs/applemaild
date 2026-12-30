@@ -1,0 +1,74 @@
+namespace applemaild
+
+// Mail writes to its index several times at every check for new mail, also when there is none:
+// then only to `properties` and to counters in `mailboxes`. This tells such a write from one that
+// matters, by reading in SQLite's write-ahead log which pages were written, and nothing else.
+//
+// The log is a header of 32 bytes, then frames: a header of 24 bytes (page number, size of the
+// database when the frame ends a transaction and else 0, two salts, two checksums) and the page.
+// Mail starts the log over from time to time, with new salts. See sqlite.org/fileformat2.html.
+
+/// How far the log was read, and the pages whose content does not matter here.
+pub struct WalSeen {
+    salt: u64
+    frames: u64
+    quiet: Vec<u32>
+}
+
+pub fn WalSeen.new() -> WalSeen { WalSeen { salt: 0, frames: 0, quiet: [] } }
+
+fn big_endian(b: [u8], at: u64, len: u64) -> u64 {
+    let v: u64 = 0
+    for k in at..at + len { v = (v << 8) | b[k].to_u64() }
+    v
+}
+
+/// Reads on to the last whole transaction in the log. True only when it is certain that nothing
+/// but quiet pages was written since the last call; false also when it cannot tell.
+pub fn WalSeen.only_quiet(mut seen: WalSeen, index: str) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open("${index}-wal", .Read)? } catch { std.sys.IoError { .. } => { seen.salt = 0; return false } }
+    let quiet = try { seen.read_on(fd)? } catch { std.sys.IoError { .. } => { seen.salt = 0; false } }
+    std.sys.Fs.close(move fd) ?? ()
+    quiet
+}
+
+fn WalSeen.read_on(mut seen: WalSeen, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 32, mut b)? < 32 { seen.salt = 0; return false }
+    let page_size = big_endian(b.view_of(), 8, 4)
+    let salt = big_endian(b.view_of(), 16, 8)
+    // Started over: what was written at the end of the old log may never have been seen.
+    let certain = salt == seen.salt
+    if !certain { seen.salt = salt; seen.frames = 0 }
+    let at = seen.frames
+    let part = true
+    loop {
+        b.clear()
+        if std.sys.Fs.read_at(fd, 32 + at * (page_size + 24), 24, mut b)? < 24 { break }
+        if big_endian(b.view_of(), 8, 8) != salt { break }
+        at += 1
+        if !seen.quiet.contains(big_endian(b.view_of(), 0, 4).to_u32()) { part = false }
+        // Frames after the last end of a transaction are not valid yet: leave them for later.
+        if big_endian(b.view_of(), 4, 4) != 0 {
+            seen.frames = at
+            if !part { certain = false }
+            part = true
+        }
+    }
+    certain
+}
+
+/// The pages of `properties`, and those of the table `mailboxes` without its indexes: a new
+/// mailbox or a new address of one also writes to an index. A page that changes hands goes
+/// through the list of free pages, which is on page 1, and page 1 is never quiet.
+pub fn quiet_pages(index: str) -> Vec<u32> needs { sqlite3.Lib } {
+    let out: Vec<u32> = []
+    try {
+        let db = sqlite3.Db.open_read(index)?
+        defer db.close()
+        let q = db.prepare("SELECT pageno FROM dbstat WHERE name IN ('properties', 'sqlite_autoindex_properties_1', 'mailboxes')")?
+        while q.next()? { if q.int(0) > 1 { out.push(q.int(0).to_u32()) } }
+        q.finalize()
+    } catch { sqlite3.Error { .. } => out.clear() }
+    out
+}

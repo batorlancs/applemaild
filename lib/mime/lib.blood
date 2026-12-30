@@ -1,0 +1,419 @@
+namespace mime
+
+// Mail (RFC 5322 and MIME) read from bytes. Nothing here touches a file, and nothing traps or
+// fails on any input: a message that is broken gives the parts that could still be found.
+//
+// `parse` copies no body. It records where each part's body is in the source, and
+// `body_bytes` / `body_text` decode one part when it is asked for.
+
+pub struct Addr {
+    name: str
+    address: str
+}
+
+pub struct Part {
+    /// IMAP part number, which is also Apple Mail's `Attachments/<rowid>/<number>` folder.
+    /// The only part of a message that is not multipart is "1". The outermost multipart has
+    /// "", and the multipart at the top of a forwarded message has the number of that message.
+    number: str
+    /// Content type in lower case, without parameters: "text/plain".
+    kind: str
+    /// Lower case, "" when the part names none.
+    charset: str
+    /// File name, decoded. "" when the part has none.
+    name: str
+    /// Content-ID without the angle brackets.
+    content_id: str
+    /// "attachment", "inline", or "" when the part does not say.
+    disposition: str
+    /// Content-Transfer-Encoding in lower case, "" when the part does not say.
+    encoding: str
+    /// Where the body is in the source, still encoded. For a multipart it is the whole of it.
+    body_from: u64
+    body_to: u64
+    /// The part has an X-Apple-Content-Length header: Apple Mail took its body out.
+    cut_out: bool
+    /// That header's value: the size of the body that was taken out.
+    cut_len: u64
+    multipart: bool
+    /// 0 for the message itself, one more for each multipart or forwarded message around it.
+    depth: u8
+}
+
+pub struct Message {
+    subject: str
+    from: Vec<Addr>
+    to: Vec<Addr>
+    cc: Vec<Addr>
+    bcc: Vec<Addr>
+    reply_to: Vec<Addr>
+    /// Unix seconds, 0 when the message has no date that can be read.
+    date: i64
+    /// Without the angle brackets.
+    message_id: str
+    in_reply_to: str
+    references: Vec<str>
+    /// Where the body starts: the end of the top header block and of its empty line.
+    headers_to: u64
+    /// Every part, depth first, multiparts and leaves alike.
+    parts: Vec<Part>
+}
+
+/// Multiparts and forwarded messages nested deeper than this are kept as one leaf.
+priv const MAX_DEPTH: u8 = 32
+
+/// Marks "no part is open" while a multipart is split.
+priv const NO_PART: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What the headers of one entity say about its content.
+priv struct Entity {
+    kind: str
+    charset: str
+    boundary: Vec<u8>
+    type_name: str
+    file_name: str
+    content_id: str
+    disposition: str
+    encoding: str
+    cut_out: bool
+    cut_len: u64
+}
+
+/// Parses a message. Never fails and never traps, whatever the bytes are.
+pub fn parse(src: [u8]) -> Message {
+    let m = Message {
+        subject: "", from: [], to: [], cc: [], bcc: [], reply_to: [], date: 0,
+        message_id: "", in_reply_to: "", references: [], headers_to: 0, parts: [],
+    }
+    parse_entity(src, mut m, 0, src.len(), "1", "", 0, false, true)
+    m
+}
+
+/// Reads one entity (a message, or one part of a multipart) from `src[from..to]` and appends
+/// it and everything inside it to `m.parts`. `leaf_number` is its number when it is a leaf,
+/// `container_number` when it is a multipart.
+priv fn parse_entity(
+    src: [u8], mut m: Message, from: u64, to: u64, leaf_number: str, container_number: str,
+    depth: u8, in_digest: bool, top: bool,
+) {
+    let e = Entity {
+        kind: "", charset: "", boundary: [], type_name: "", file_name: "", content_id: "",
+        disposition: "", encoding: "", cut_out: false, cut_len: 0,
+    }
+    let seen: u32 = 0
+    let at = from
+    while true {
+        let .Some(f) = next_field(src, mut at, to) else { break }
+        read_field(src, f, mut e, mut m, top, mut seen)
+    }
+    let body_from = at
+    if top { m.headers_to = body_from }
+    if e.kind.len() == 0 {
+        e.kind = if in_digest { "message/rfc822" } else { "text/plain" }
+    }
+    let name = if e.file_name.len() > 0 { e.file_name.clone() } else { e.type_name.clone() }
+    let is_multipart = e.kind.starts_with("multipart/") && e.boundary.len() > 0 && depth < MAX_DEPTH
+    let index = m.parts.len()
+    m.parts.push(Part {
+        number: if is_multipart { container_number.clone() } else { leaf_number.clone() },
+        kind: e.kind.clone(), charset: e.charset.clone(), name, content_id: e.content_id.clone(),
+        disposition: e.disposition.clone(), encoding: e.encoding.clone(), body_from, body_to: to,
+        cut_out: e.cut_out, cut_len: e.cut_len, multipart: is_multipart, depth,
+    })
+    if is_multipart {
+        let digest = e.kind == "multipart/digest"
+        let children = split_multipart(src, mut m, body_from, to, e.boundary, container_number, depth, digest)
+        if children == 0 && !blank(src, body_from, to) {
+            // No boundary line anywhere: show what is there as text.
+            m.parts[index].multipart = false
+            m.parts[index].kind = "text/plain"
+            m.parts[index].number = leaf_number.clone()
+        }
+        return
+    }
+    if depth >= MAX_DEPTH || e.cut_out || body_from >= to { return }
+    if e.kind != "message/rfc822" && e.kind != "message/global" { return }
+    if !identity_encoding(e.encoding) { return }
+    // A forwarded message: its parts are numbered under this part.
+    let first = leaf_number.clone()
+    first.push(".1")
+    parse_entity(src, mut m, body_from, to, first, leaf_number, depth + 1, false, false)
+}
+
+/// Splits `src[from..to]` at the lines "--boundary" and parses each piece. Returns how many
+/// pieces there were. A missing closing line ends the last piece at `to`.
+priv fn split_multipart(
+    src: [u8], mut m: Message, from: u64, to: u64, boundary: [u8], number: str, depth: u8,
+    digest: bool,
+) -> u64 {
+    let delim = std.bytes.Bytes.with_capacity(boundary.len() + 2)
+    delim.push_byte('-')
+    delim.push_byte('-')
+    delim.push_bytes(boundary)
+    let dl = delim.len()
+    let at = from
+    let part_from = NO_PART
+    let count: u64 = 0
+    while at < to {
+        let pos = std.bytes.find(src, at, to, delim.view_of())
+        if pos >= to { break }
+        if pos > from && src[pos - 1] != '\n' {
+            at = pos + 1
+            continue
+        }
+        let after = pos + dl
+        let closing = after + 1 < to && src[after] == '-' && src[after + 1] == '-'
+        if closing { after += 2 }
+        while after < to && (src[after] == ' ' || src[after] == '\t' || src[after] == '\r') { after += 1 }
+        if after < to && src[after] != '\n' {
+            // A longer boundary that only starts like ours.
+            at = pos + 1
+            continue
+        }
+        let next_line = if after < to { after + 1 } else { to }
+        if part_from != NO_PART {
+            // The line end before a boundary line belongs to the boundary.
+            let part_to = pos
+            if part_to > part_from && src[part_to - 1] == '\n' {
+                part_to -= 1
+                if part_to > part_from && src[part_to - 1] == '\r' { part_to -= 1 }
+            }
+            count += 1
+            let n = child_number(number, count)
+            parse_entity(src, mut m, part_from, part_to, n, n, depth + 1, digest, false)
+        }
+        if closing {
+            part_from = NO_PART
+            break
+        }
+        part_from = next_line
+        at = next_line
+    }
+    if part_from != NO_PART {
+        count += 1
+        let n = child_number(number, count)
+        parse_entity(src, mut m, part_from, to, n, n, depth + 1, digest, false)
+    }
+    count
+}
+
+priv fn child_number(parent: str, index: u64) -> str {
+    let n = parent.clone()
+    if n.len() > 0 { n.push(".") }
+    std.text.push_u64(mut n, index)
+    n
+}
+
+priv fn identity_encoding(encoding: str) -> bool {
+    encoding == "" || encoding == "7bit" || encoding == "8bit" || encoding == "binary"
+}
+
+/// Whether `src[from..to]` holds nothing but white space.
+priv fn blank(src: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let c = src[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+        i += 1
+    }
+    true
+}
+
+// Bits of `seen`: a header that may appear once is read the first time only.
+priv const SEEN_TYPE: u32 = 1
+priv const SEEN_ENCODING: u32 = 2
+priv const SEEN_DISPOSITION: u32 = 4
+priv const SEEN_ID: u32 = 8
+priv const SEEN_SUBJECT: u32 = 16
+priv const SEEN_DATE: u32 = 32
+priv const SEEN_MESSAGE_ID: u32 = 64
+priv const SEEN_IN_REPLY_TO: u32 = 128
+priv const SEEN_REFERENCES: u32 = 256
+priv const SEEN_FROM: u32 = 512
+priv const SEEN_REPLY_TO: u32 = 1024
+
+priv fn first_time(mut seen: u32, bit: u32) -> bool {
+    if seen & bit != 0 { return false }
+    seen = seen | bit
+    true
+}
+
+/// Takes what one header field says into `e`, and into `m` when the field is in the top
+/// header block of the message.
+priv fn read_field(src: [u8], f: Field, mut e: Entity, mut m: Message, top: bool, mut seen: u32) {
+    let n = f.name_to - f.name_from
+    if n < 2 || n > 25 { return }
+    let c = std.text.ascii_lower(src[f.name_from])
+    if c == 'c' {
+        if n == 2 {
+            if top && named(src, f, "cc") { push_addresses(unfold(src, f.value_from, f.value_to), mut m.cc) }
+        } else if named(src, f, "content-type") {
+            if first_time(mut seen, SEEN_TYPE) { read_content_type(unfold(src, f.value_from, f.value_to), mut e) }
+        } else if named(src, f, "content-transfer-encoding") {
+            if first_time(mut seen, SEEN_ENCODING) { e.encoding = first_token(unfold(src, f.value_from, f.value_to)) }
+        } else if named(src, f, "content-disposition") {
+            if first_time(mut seen, SEEN_DISPOSITION) { read_disposition(unfold(src, f.value_from, f.value_to), mut e) }
+        } else if named(src, f, "content-id") {
+            if first_time(mut seen, SEEN_ID) { e.content_id = first_id(unfold(src, f.value_from, f.value_to)) }
+        }
+        return
+    }
+    if c == 'x' {
+        if named(src, f, "x-apple-content-length") {
+            e.cut_out = true
+            e.cut_len = leading_number(unfold(src, f.value_from, f.value_to))
+        }
+        return
+    }
+    if !top { return }
+    if c == 's' {
+        if named(src, f, "subject") && first_time(mut seen, SEEN_SUBJECT) {
+            m.subject = decode_words(unfold(src, f.value_from, f.value_to))
+        }
+    } else if c == 'f' {
+        if named(src, f, "from") && first_time(mut seen, SEEN_FROM) {
+            push_addresses(unfold(src, f.value_from, f.value_to), mut m.from)
+        }
+    } else if c == 't' {
+        if named(src, f, "to") { push_addresses(unfold(src, f.value_from, f.value_to), mut m.to) }
+    } else if c == 'b' {
+        if named(src, f, "bcc") { push_addresses(unfold(src, f.value_from, f.value_to), mut m.bcc) }
+    } else if c == 'd' {
+        if named(src, f, "date") && first_time(mut seen, SEEN_DATE) {
+            m.date = date_of(unfold(src, f.value_from, f.value_to))
+        }
+    } else if c == 'm' {
+        if named(src, f, "message-id") && first_time(mut seen, SEEN_MESSAGE_ID) {
+            m.message_id = first_id(unfold(src, f.value_from, f.value_to))
+        }
+    } else if c == 'i' {
+        if named(src, f, "in-reply-to") && first_time(mut seen, SEEN_IN_REPLY_TO) {
+            m.in_reply_to = first_id(unfold(src, f.value_from, f.value_to))
+        }
+    } else if c == 'r' {
+        if named(src, f, "references") {
+            if first_time(mut seen, SEEN_REFERENCES) { push_ids(unfold(src, f.value_from, f.value_to), mut m.references) }
+        } else if named(src, f, "reply-to") && first_time(mut seen, SEEN_REPLY_TO) {
+            push_addresses(unfold(src, f.value_from, f.value_to), mut m.reply_to)
+        }
+    }
+}
+
+/// A header of the top header block, unfolded, with its encoded words decoded. The first one
+/// when the header appears more than once. `name` is matched without regard to case.
+pub fn header(src: [u8], m: Message, name: str) -> Option<str> {
+    match header_raw(src, m, name) {
+        .Some(v) => .Some(decode_words(v)),
+        .None => .None,
+    }
+}
+
+/// The same header as `header`, unfolded but not decoded: what `parse_addresses` wants.
+pub fn header_raw(src: [u8], m: Message, name: str) -> Option<Vec<u8>> {
+    let to = std.num.min(m.headers_to, src.len())
+    let at: u64 = 0
+    while true {
+        let .Some(f) = next_field(src, mut at, to) else { break }
+        if named(src, f, name) { return .Some(unfold(src, f.value_from, f.value_to)) }
+    }
+    .None
+}
+
+/// The message inside an `.emlx` file: its first line is the byte count of the message, which
+/// starts on the next line. A count that runs past the end of the file is cut to the file.
+/// `.None` when the first line is not a number.
+pub fn emlx_message(file: [u8]) -> Option<(u64, u64)> {
+    let n = file.len()
+    let i: u64 = 0
+    while i < n && (file[i] == ' ' || file[i] == '\t') { i += 1 }
+    let digits: u64 = 0
+    let count: u64 = 0
+    while i < n && file[i] >= '0' && file[i] <= '9' {
+        if digits >= 18 { return .None }
+        count = count * 10 + (file[i] - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { return .None }
+    while i < n && (file[i] == ' ' || file[i] == '\t' || file[i] == '\r') { i += 1 }
+    if i >= n || file[i] != '\n' { return .None }
+    let from = i + 1
+    let to = if count > n - from { n } else { from + count }
+    .Some((from, to))
+}
+
+priv fn is_message_kind(kind: str) -> bool {
+    kind == "message/rfc822" || kind == "message/global"
+}
+
+/// How good part `p` is as the text of `kind` to show, 0 the best, 4 for "not at all". A
+/// part with a body wins over an empty one, and one without a file name over a named one
+/// that does not say "inline" (that is more likely a text file that was attached).
+priv fn shown_rank(p: Part, kind: str) -> u8 {
+    if p.multipart || p.cut_out || p.kind != kind || p.disposition == "attachment" { return 4 }
+    let named: u8 = if p.name.len() > 0 && p.disposition != "inline" { 1 } else { 0 }
+    let empty: u8 = if p.body_to > p.body_from { 0 } else { 2 }
+    named + empty
+}
+
+/// The part of `kind` to show as the message's own text: the first of the best rank that is
+/// not an attachment, not cut out and not inside a forwarded message.
+priv fn shown_part(m: Message, kind: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_rank: u8 = 4
+    let skip_below: u8 = 255
+    let i: u64 = 0
+    while i < m.parts.len() {
+        let p = m.parts[i]
+        if p.depth > skip_below {
+            i += 1
+            continue
+        }
+        skip_below = if is_message_kind(p.kind) { p.depth } else { 255 }
+        let rank = shown_rank(p, kind)
+        if rank == 0 { return .Some(i) }
+        if rank < best_rank {
+            best = .Some(i)
+            best_rank = rank
+        }
+        i += 1
+    }
+    best
+}
+
+/// Index in `m.parts` of the plain text to show, if the message has one.
+pub fn text_part(m: Message) -> Option<u64> {
+    shown_part(m, "text/plain")
+}
+
+/// Index in `m.parts` of the HTML to show, if the message has one.
+pub fn html_part(m: Message) -> Option<u64> {
+    shown_part(m, "text/html")
+}
+
+/// Indices in `m.parts` of the parts that are files: everything that is not the shown text or
+/// HTML and has a file name, says it is an attachment, was cut out by Apple Mail, or is not
+/// text at all (pictures inside the HTML too: tell them by `content_id`). A forwarded message
+/// is one file; the parts inside it are not listed.
+pub fn attachments(m: Message) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let text = text_part(m) ?? NO_PART
+    let html = html_part(m) ?? NO_PART
+    let skip_below: u8 = 255
+    let i: u64 = 0
+    while i < m.parts.len() {
+        let p = m.parts[i]
+        if p.depth > skip_below {
+            i += 1
+            continue
+        }
+        skip_below = if is_message_kind(p.kind) { p.depth } else { 255 }
+        if !p.multipart && i != text && i != html {
+            if p.disposition == "attachment" || p.name.len() > 0 || p.cut_out || !p.kind.starts_with("text/") {
+                out.push(i)
+            }
+        }
+        i += 1
+    }
+    out
+}

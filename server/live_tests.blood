@@ -1,0 +1,89 @@
+namespace applemaild
+
+fn no_mail() -> Snapshot {
+    Snapshot {
+        accounts: [], mailboxes: [], addr_name: [], addr_mail: [], subjects: [], addr_fold: [], subject_fold: [], addr_blob: [], addr_ends: [], subject_blob: [], subject_ends: [],
+        rowid: [], key: [], mailbox: [], subject: [], prefix: [], prefixes: [], sender: [], received: [], sent: [], bits: [], size: [], conversation: [], files: [],
+        recip_from: [], recip_addr: [], recip_kind: [], label_from: [], label_box: [], in_mailbox: [], by_rowid: [], by_key: Map.new(), by_conversation: Map.new(), load_ns: 0,
+    }
+}
+
+fn quiet_state(revision: u64) -> State {
+    let cfg = Config { index: "", mail_root: "", accounts_db: "", data_dir: "", port: 8025, auto_index: false, control_mail: false, check_every_s: 0, check_locked_s: 0, keep_mail: false, program: "" }
+    State.new(move cfg, "t", no_mail(), revision, 0, 0, 0)
+}
+
+fn some_changes(n: u64) -> Vec<Change> {
+    [Change { revision: 0, what: "changed", key: k + 1 } for k in 0..n]
+}
+
+fn rows_in(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.split("\"what\"") { n += 1 }
+    n - 1
+}
+
+test "live: the revision a client has" {
+    assert client_revision(.None, "") == -1
+    assert client_revision(.None, "since=12") == 12
+    assert client_revision(.Some("15"), "since=12") == 15
+    assert client_revision(.Some("x"), "since=12") == -1
+    assert client_revision(.None, "since=") == -1
+}
+
+test "live: nothing recorded is no new revision" {
+    let st = quiet_state(100)
+    assert !st.record([])
+    assert st.revision == 100
+    assert st.record(some_changes(3))
+    assert st.revision == 101
+    assert st.changes.len() == 3
+}
+
+test "live: an event lists what came after, or says to start over" {
+    let st = quiet_state(100)
+    let _ = st.record(some_changes(3))
+    let _ = st.record(some_changes(2))
+    assert rows_in(event_since(st, 100).data) == 5
+    assert rows_in(event_since(st, 101).data) == 2
+    assert rows_in(event_since(st, 102).data) == 0
+    assert event_since(st, 102).id == "102"
+    assert event_since(st, 100).data.contains("\"reset\":false")
+    assert event_since(st, 99).data.contains("\"reset\":true")
+    assert event_since(st, 103).data.contains("\"reset\":true")
+    assert event_since(st, -1).data.contains("\"reset\":true")
+}
+
+test "live: too many changes for one event" {
+    let st = quiet_state(100)
+    let _ = st.record(some_changes(EVENT_CHANGES))
+    assert event_since(st, 100).data.contains("\"reset\":false")
+    let _ = st.record(some_changes(1))
+    assert event_since(st, 100).data.contains("\"reset\":true")
+    assert rows_in(event_since(st, 100).data) == 0
+    assert rows_in(event_since(st, 101).data) == 1
+}
+
+test "live: old changes go by whole revisions" {
+    let st = quiet_state(100)
+    for _ in 0..30 { let _ = st.record(some_changes(700)) }
+    assert st.changes.len() <= 20000
+    let first = st.changes[0].revision
+    let whole: u64 = 0
+    for c in st.changes { if c.revision == first { whole += 1 } }
+    assert whole == 700
+    // The revision before the oldest one kept is complete from there; one earlier is not.
+    let o = std.bytes.Bytes.new()
+    let _ = put_changes_since(mut o, st, (first - 1).to_i64(), std.u64.MAX)
+    assert std.text.from_utf8_lossy(o.view_of()).contains("\"reset\":false")
+    let p = std.bytes.Bytes.new()
+    let _ = put_changes_since(mut p, st, (first - 2).to_i64(), std.u64.MAX)
+    assert std.text.from_utf8_lossy(p.view_of()).contains("\"reset\":true")
+}
+
+test "live: one revision larger than all that is kept" {
+    let st = quiet_state(100)
+    let _ = st.record(some_changes(30000))
+    assert event_since(st, 100).data.contains("\"reset\":true")
+    assert event_since(st, 101).data.contains("\"reset\":false")
+}

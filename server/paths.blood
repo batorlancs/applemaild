@@ -1,0 +1,60 @@
+namespace applemaild
+
+/// The folders of one mailbox that hold `Data`: Mail keeps a folder with a generated name
+/// between the mailbox folder and its data, and now and then more than one.
+pub fn data_dirs(mail_root: str, account: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = "${mail_root}/${account}"
+    for part in path.split("/") {
+        if part.len() > 0 { dir.push("/${part}.mbox") }
+    }
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir { continue }
+        let data = "${dir}/${e.name}/Data"
+        if std.sys.Fs.exists(data) ?? false { out.push(data) }
+    }
+    out
+}
+
+/// The folder under `Data` that holds a row's `Messages` and `Attachments`: the digits of the
+/// row number without its last three, lowest first. Row 121965 is in `1/2/1`, row 965 in none.
+pub fn digit_dir(data: str, rowid: i64) -> str {
+    let dir = data.clone()
+    let n = rowid / 1000
+    while n > 0 {
+        dir.push("/${n % 10}")
+        n = n / 10
+    }
+    dir
+}
+
+/// Where a message's file is, and whether Mail holds only a part of it.
+pub struct Located {
+    path: str
+    partial: bool
+    /// The folder that holds this message's cut-out attachments, one folder per part number.
+    attachments: str
+}
+
+pub fn locate(dirs: Vec<str>, rowid: i64) -> Option<Located> needs { std.sys.Fs } {
+    for data in dirs {
+        let dir = digit_dir(data, rowid)
+        let attachments = "${dir}/Attachments/${rowid}"
+        let whole = "${dir}/Messages/${rowid}.emlx"
+        if std.sys.Fs.exists(whole) ?? false { return .Some(Located { path: whole, partial: false, attachments }) }
+        let part = "${dir}/Messages/${rowid}.partial.emlx"
+        if std.sys.Fs.exists(part) ?? false { return .Some(Located { path: part, partial: true, attachments }) }
+    }
+    .None
+}
+
+/// The one file in an attachment's folder, when Mail has it.
+pub fn stored_attachment(attachments: str, part: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = "${attachments}/${part}"
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && !e.name.starts_with(".") { return .Some("${dir}/${e.name}") }
+    }
+    .None
+}

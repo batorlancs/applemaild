@@ -1,0 +1,161 @@
+namespace mime
+
+// The Date header (RFC 5322, with the obsolete forms): "Tue, 1 Jul 2003 10:52:37 +0200".
+
+/// The Unix time of a Date header value, 0 when it cannot be read. The day of the week and
+/// comments are ignored, a two-digit year is 1950 to 2049, and a zone that is not known
+/// counts as UTC.
+pub fn parse_date(value: str) -> i64 {
+    date_of(value)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Reads digits at `at` and moves it past them. Returns the number and how many digits it
+/// had; more than nine digits give a count of 99 so that the caller drops the value.
+priv fn read_digits(v: [u8], mut at: u64, to: u64) -> (i64, u64) {
+    let n: i64 = 0
+    let digits: u64 = 0
+    while at < to && is_digit(v[at]) {
+        if digits < 9 { n = n * 10 + (v[at] - '0').to_i64() }
+        digits += 1
+        at += 1
+    }
+    if digits > 9 { return (0, 99) }
+    (n, digits)
+}
+
+/// 0 to 11 for a word that starts like a month's name, -1 for any other.
+priv fn month_of(v: [u8], from: u64, to: u64) -> i64 {
+    if to - from < 3 { return -1 }
+    let names: [u8] = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let a = std.text.ascii_lower(v[from])
+    let b = std.text.ascii_lower(v[from + 1])
+    let c = std.text.ascii_lower(v[from + 2])
+    let m: u64 = 0
+    while m < 12 {
+        if names[m * 3] == a && names[m * 3 + 1] == b && names[m * 3 + 2] == c { return m.to_i64() }
+        m += 1
+    }
+    -1
+}
+
+/// Seconds east of UTC for a zone name. A name that is not known is UTC.
+priv fn zone_of(v: [u8], from: u64, to: u64) -> i64 {
+    let z = lower_text(v, from, to)
+    if z == "est" || z == "cdt" { return -5 * 3600 }
+    if z == "edt" { return -4 * 3600 }
+    if z == "cst" || z == "mdt" { return -6 * 3600 }
+    if z == "mst" || z == "pdt" { return -7 * 3600 }
+    if z == "pst" { return -8 * 3600 }
+    if z == "cet" || z == "bst" || z == "ist" { return 3600 }
+    if z == "cest" || z == "eet" { return 2 * 3600 }
+    if z == "eest" { return 3 * 3600 }
+    0
+}
+
+/// Days from 1970-01-01 to the given day of the proleptic Gregorian calendar.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let year_of_era = y - era * 400
+    let month_from_march = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146097 + day_of_era - 719468
+}
+
+priv fn date_of(v: [u8]) -> i64 {
+    let n = v.len()
+    let day: i64 = -1
+    let month: i64 = -1
+    let year: i64 = -1
+    let hour: i64 = -1
+    let minute: i64 = 0
+    let second: i64 = 0
+    let offset: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = v[i]
+        if is_space(c) || c == ',' {
+            i += 1
+        } else if c == '(' {
+            let depth: u64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                if v[i] == '\\' && i + 1 < n {
+                    i += 1
+                } else if v[i] == '(' {
+                    depth += 1
+                } else if v[i] == ')' {
+                    depth -= 1
+                }
+                i += 1
+            }
+        } else if is_digit(c) {
+            let (first, digits) = read_digits(v, mut i, n)
+            if i < n && v[i] == ':' && hour == -1 {
+                // hh:mm, hh:mm:ss, and fractions of a second that some programs add.
+                hour = if digits <= 2 { first } else { 99 }
+                i += 1
+                let (mm, md) = read_digits(v, mut i, n)
+                minute = if md >= 1 && md <= 2 { mm } else { 99 }
+                if i < n && v[i] == ':' {
+                    i += 1
+                    let (ss, sd) = read_digits(v, mut i, n)
+                    second = if sd >= 1 && sd <= 2 { ss } else { 99 }
+                    if i < n && v[i] == '.' {
+                        i += 1
+                        while i < n && is_digit(v[i]) { i += 1 }
+                    }
+                }
+            } else if digits <= 2 && day == -1 {
+                day = first
+            } else if year == -1 && digits <= 4 {
+                year = if digits == 2 && first < 50 { first + 2000 } else if digits <= 3 { first + 1900 } else { first }
+            } else {
+                // A number that has no place: skip what is glued to it.
+                while i < n && !is_space(v[i]) && v[i] != ',' && v[i] != '(' { i += 1 }
+            }
+        } else if (c == '+' || c == '-') && i + 1 < n && is_digit(v[i + 1]) {
+            i += 1
+            let (hhmm, digits) = read_digits(v, mut i, n)
+            let hh: i64 = 0
+            let mm: i64 = 0
+            if digits == 4 {
+                hh = hhmm / 100
+                mm = hhmm % 100
+            } else if digits <= 2 {
+                hh = hhmm
+                if i < n && v[i] == ':' {
+                    i += 1
+                    let (m2, d2) = read_digits(v, mut i, n)
+                    if d2 == 2 { mm = m2 }
+                }
+            }
+            if hour != -1 && hh <= 23 && mm <= 59 {
+                offset = hh * 3600 + mm * 60
+                if c == '-' { offset = 0 - offset }
+            }
+        } else if is_letter(c) {
+            let from = i
+            while i < n && is_letter(v[i]) { i += 1 }
+            let m = month_of(v, from, i)
+            if m >= 0 && month == -1 {
+                month = m
+            } else if hour != -1 {
+                offset = zone_of(v, from, i)
+            }
+        } else {
+            i += 1
+        }
+    }
+    if day < 1 || day > 31 || month < 0 || year < 0 || hour < 0 || hour > 23 || minute > 59 || second > 60 { return 0 }
+    days_from_civil(year, month + 1, day) * 86400 + hour * 3600 + minute * 60 + second - offset
+}

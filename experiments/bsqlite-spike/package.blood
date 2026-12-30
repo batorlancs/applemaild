@@ -1,0 +1,6 @@
+Package {
+    name: "applemaild"
+    version: "0.1.0"
+    entry: "applemaild.main"
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}

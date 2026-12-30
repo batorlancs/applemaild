@@ -1,0 +1,160 @@
+namespace applemaild
+
+fn arg_after(args: Vec<str>, name: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    fallback.clone()
+}
+
+fn has(args: Vec<str>, name: str) -> bool {
+    args.contains(name)
+}
+
+const USAGE: str = "applemaild: a read-only local server for Apple Mail
+
+  applemaild [serve]   serve http://127.0.0.1:8025 (the default)
+  applemaild index     bring the search store up to date, then exit
+  applemaild token     print the token a request must bring (--header: as a JSON object of headers)
+  applemaild google    let Google tell of new Gmail at once (allow, list, forget)
+
+  --mail DIR        Mail's folder (default ~/Library/Mail/V10)
+  --accounts FILE   the system account store (default ~/Library/Accounts/Accounts4.sqlite)
+  --data DIR        where applemaild keeps its own store (default ~/Library/Application Support/applemaild)
+  --port N          serve: the port (default 8025)
+  --no-index        serve: do not start the indexer when mail changes
+  --no-mail         serve: never ask Mail.app for anything
+  --check-every N   serve: ask Mail to check for new mail every N seconds (default 1800, 0 never;
+                    Mail reads the state of every message of a Gmail account at each one)
+  --check-locked N  serve: the same while the screen is locked (default 1800)
+  --keep-mail-running  serve: start Mail without a window when it is not running
+  --limit N         index: read at most N messages in this run
+  --quiet           index: print only the result
+"
+
+fn config(args: Vec<str>) -> Config needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let real = "${home}/Library/Mail/V10"
+    let root = arg_after(args, "--mail", real)
+    let program = if std.os.argv0_bytes() is .Some(p) { std.text.from_utf8_lossy(p.view_of()) } else { "applemaild" }
+    Config {
+        index: "${root}/MailData/Envelope Index",
+        // Mail.app is only ever asked about the real mailbox, never about a test folder.
+        control_mail: root == real && !has(args, "--no-mail"),
+        mail_root: root,
+        accounts_db: arg_after(args, "--accounts", "${home}/Library/Accounts/Accounts4.sqlite"),
+        data_dir: arg_after(args, "--data", "${home}/Library/Application Support/applemaild"),
+        port: (std.num.parse_u64(arg_after(args, "--port", "8025")) ?? 8025).to_u16(),
+        auto_index: !has(args, "--no-index"),
+        check_every_s: std.num.parse_u64(arg_after(args, "--check-every", "1800")) ?? 1800,
+        check_locked_s: std.num.parse_u64(arg_after(args, "--check-locked", "1800")) ?? 1800,
+        keep_mail: has(args, "--keep-mail-running"),
+        program,
+    }
+}
+
+fn run_index(cfg: Config, args: Vec<str>) -> u8 needs { sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let limit = std.num.parse_u64(arg_after(args, "--limit", "0")) ?? 0
+    // One indexer at a time: a second one leaves at once.
+    let _ = try { make_own_dir(cfg.data_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let done = try {
+        std.sys.Fs.with_lock("${cfg.data_dir}/index.lock", .ExclusiveNonBlocking, { =>
+            let r = index_once(cfg, limit, has(args, "--quiet"))?
+            let mb = r.bytes / 1048576
+            let ms = r.ns / 1000000
+            std.sys.Stdio.eprintln("applemaild index: ${r.indexed} read (${mb} MB), ${r.no_file} without a file, ${r.removed} forgotten, ${r.left} left, ${r.messages} messages, ${ms} ms")
+        })?
+        0u8
+    } catch {
+        sqlite3.Error { code, message } => { std.sys.Stdio.eprintln("applemaild index: ${message} (${code})"); 1u8 },
+        std.sys.IoError { kind, path } => {
+            // Another indexer holds the lock, and does the work.
+            if kind is .WouldBlock { return 0 }
+            std.sys.Stdio.eprintln("applemaild index: cannot use ${path}")
+            1u8
+        },
+    }
+    done
+}
+
+/// The token, or `None` after saying why there is none.
+fn token_or_say(cfg: Config) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try { Option.Some(own_token(cfg.data_dir)?) } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("applemaild: cannot keep a token at ${path}"); .None },
+        _ => { std.sys.Stdio.eprintln("applemaild: the system gave no random bytes for a token"); .None },
+    }
+}
+
+fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsRoots, std.sys.Random, sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let snap = try { Snapshot.load(cfg.index, cfg.accounts_db)? } catch {
+        sqlite3.Error { code, message } => {
+            std.sys.Stdio.eprintln("applemaild: cannot read ${cfg.index}: ${message} (${code}). Reading Mail's files needs Full Disk Access.")
+            return 1
+        }
+    }
+    let .Some(token) = token_or_say(cfg) else { return 1 }
+    std.sys.Stdio.eprintln("applemaild: ${snap.len()} messages loaded in ${snap.load_ns / 1000000} ms, http://127.0.0.1:${cfg.port}/v1/health")
+    // Revisions go on from the clock, so one from before a restart is always older than this run.
+    let born = std.time.wall_ns().to_u64() / 1000000
+    let port = cfg.port
+    let stamp = index_stamp(cfg.index)
+    if cfg.auto_index { let _ = start_indexer(cfg) }
+    let cfg_copy = cfg.clone()
+    let first = State.new(move cfg, move token, move snap, born, stamp, std.perf.now_ns(), std.time.wall_ns() / 1000000000)
+    first.apply_counts()
+    first.store.stamp = index_stamp(store_path(first.cfg.data_dir))
+    let state = std.sync.Shared.new_mutex(move first)
+    defer std.sync.Shared.release_mutex(move state)
+    let work = cfg_copy
+    let bench = std.sync.Shared.new_mutex(Bench { wanted: false, stop: false, ready: .None, error: "", cost_ns: 0 })
+    defer std.sync.Shared.release_mutex(move bench)
+    scope {
+        let worker = fork { build_when_wanted(work, bench) }
+        let google = fork {
+            provide { http.DnsLookup, http.Client.Reactor(google_client(at)) } { follow_google(work, at, state, bench) }
+        }
+        let code = answer_requests(port, state, bench)
+        std.sync.Shared.with_mutex(bench, { mut b => b.stop = true })
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move google)
+        code
+    }
+}
+
+/// The server's one thread: answers requests, follows Mail and tells the listeners.
+fn answer_requests(port: u16, state: std.sync.Shared<std.sync.Mutex<State>>, bench: std.sync.Shared<std.sync.Mutex<Bench>>) -> u8 needs { sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.Memory(http.SseHubConfig {}), Api(state) } {
+            provide { Live(state), Tick(state, bench) } {
+                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(200) })?
+            }
+        }
+        0u8
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("applemaild: cannot serve on port ${port}: ${path}"); 1u8 },
+        _ => { std.sys.Stdio.eprintln("applemaild: two routes are the same"); 1u8 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if has(args, "--help") || has(args, "-h") {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return 0
+        }
+        let cfg = config(args)
+        let at = google_at(args, cfg.control_mail || arg_after(args, "--mail", "").len() == 0)
+        if args.len() > 0 && args[0] == "index" { return run_index(cfg, args) }
+        if args.len() > 0 && args[0] == "token" {
+            let .Some(token) = token_or_say(cfg) else { return 1 }
+            std.sys.Stdio.write_out(if has(args, "--header") { "{\"Authorization\":\"Bearer ${token}\"}\n" } else { "${token}\n" }) ?? ()
+            return 0
+        }
+        if args.len() == 5 && args[0] == "try-find" { return try_find(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 10) }
+        if args.len() > 0 && args[0] == "google" {
+            provide { http.DnsLookup, http.Client.Reactor(google_client(at)) } { return google_command(cfg, at, args) }
+        }
+        serve(move cfg, at)
+    }
+}

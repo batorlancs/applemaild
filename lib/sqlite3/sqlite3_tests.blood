@@ -1,0 +1,70 @@
+namespace sqlite3
+
+test "a table is written and read back" {
+    provide { std.sys.Host, Lib } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite3")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = Db.open_write(dir.join("t.db")?)?
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, data BLOB)")?
+        let ins = db.prepare("INSERT INTO t (name, data) VALUES (?1, ?2)")?
+        ins.bind_text(1, "árvíztűrő")
+        ins.bind_blob(2, b"\x00\x01\x02")
+        ins.run()?
+        ins.reset()
+        ins.bind_text(1, "second")
+        ins.bind_null(2)
+        ins.run()?
+        ins.finalize()
+        assert db.int("SELECT count(*) FROM t")? == 2
+        let q = db.prepare("SELECT id, name, data FROM t ORDER BY id")?
+        assert q.next()?
+        assert q.int(0) == 1
+        assert q.text(1) == "árvíztűrő"
+        assert q.bytes(2).len() == 3
+        assert q.next()?
+        assert q.text(1) == "second"
+        assert q.is_null(2)
+        assert !q.next()?
+        q.finalize()
+        db.close()
+    }
+}
+
+test "a read-only connection refuses to write" {
+    provide { std.sys.Host, Lib } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite3")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("t.db")?
+        let w = Db.open_write(path)?
+        w.exec("CREATE TABLE t (id INTEGER)")?
+        w.close()
+        let r = Db.open_read(path)?
+        let refused = try { r.exec("INSERT INTO t VALUES (1)")?; false } catch { Error { .. } => true }
+        assert refused
+        r.close()
+    }
+}
+
+test "full-text search with the trigram tokenizer finds a part of a word" {
+    provide { std.sys.Host, Lib } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite3")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = Db.open_write(dir.join("t.db")?)?
+        db.exec("CREATE VIRTUAL TABLE f USING fts5(body, tokenize='trigram')")?
+        db.exec("INSERT INTO f (body) VALUES ('the quarterly invoice is attached')")?
+        assert db.int("SELECT count(*) FROM f WHERE f MATCH 'voic'")? == 1
+        assert db.int("SELECT count(*) FROM f WHERE f MATCH 'zzz'")? == 0
+        db.close()
+    }
+}
+
+test "a bad statement fails with SQLite's words" {
+    provide { std.sys.Host, Lib } {
+        let dir = std.r#test.TempDir.with_prefix("sqlite3")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = Db.open_write(dir.join("t.db")?)?
+        let words = try { db.exec("SELEKT 1")?; "" } catch { Error { message, .. } => message }
+        assert words.contains("syntax error")
+        db.close()
+    }
+}

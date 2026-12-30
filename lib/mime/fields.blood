@@ -1,0 +1,324 @@
+namespace mime
+
+// Header fields: finding them in a header block, unfolding them, and reading the parameters
+// of Content-Type and Content-Disposition (RFC 2045, RFC 2183, RFC 2231).
+
+/// One header field: where its name and its value are in the source. The value still has its
+/// folds, and ends before the line end of its last line.
+@derive(Copy)
+priv struct Field {
+    name_from: u64
+    name_to: u64
+    value_from: u64
+    value_to: u64
+}
+
+/// The next header field of the block that starts at `at`, which is left at the line after
+/// it. `.None` at the end of the block, with `at` where the body starts: after the empty
+/// line, or at the first line that is no header field when the empty line is missing (some
+/// calendar messages of Exchange have none), or at `to`.
+priv fn next_field(src: [u8], mut at: u64, to: u64) -> Option<Field> {
+    while at < to {
+        let c = src[at]
+        if c == '\n' {
+            at += 1
+            return .None
+        }
+        if c == '\r' && at + 1 < to && src[at + 1] == '\n' {
+            at += 2
+            return .None
+        }
+        let start = at
+        let line_end = std.bytes.find_byte(src, at, to, '\n')
+        let next = if line_end < to { line_end + 1 } else { to }
+        // A name is printable ASCII without spaces, then the colon; spaces before the colon
+        // are let through, and so is a line that has no name at all (": " occurs in real
+        // mail, in the middle of the headers).
+        let colon = start
+        while colon < line_end && src[colon] > ' ' && src[colon] < 0x7F && src[colon] != ':' { colon += 1 }
+        let name_to = colon
+        while colon < line_end && (src[colon] == ' ' || src[colon] == '\t') { colon += 1 }
+        if colon >= line_end || src[colon] != ':' {
+            if c == ' ' || c == '\t' || mbox_line(src, start, line_end) {
+                // A continuation of nothing, or the "From " line of a mailbox file: skipped.
+                at = next
+                continue
+            }
+            return .None
+        }
+        at = next
+        // Lines that start with white space continue the value.
+        let end = line_end
+        while at < to && (src[at] == ' ' || src[at] == '\t') {
+            end = std.bytes.find_byte(src, at, to, '\n')
+            at = if end < to { end + 1 } else { to }
+        }
+        if end > colon + 1 && src[end - 1] == '\r' { end -= 1 }
+        return .Some(Field { name_from: start, name_to, value_from: colon + 1, value_to: end })
+    }
+    .None
+}
+
+priv fn mbox_line(src: [u8], from: u64, to: u64) -> bool {
+    let at = if from < to && src[from] == '>' { from + 1 } else { from }
+    to - at >= 5 && std.bytes.eq(src[at..at + 5], "From ")
+}
+
+/// Whether the field's name is `name`, without regard to ASCII case.
+priv fn named(src: [u8], f: Field, name: [u8]) -> bool {
+    if f.name_to - f.name_from != name.len() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if std.text.ascii_lower(src[f.name_from + i]) != std.text.ascii_lower(name[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+/// A header value without its line ends and without white space at either end.
+priv fn unfold(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    let a = from
+    let b = to
+    while a < b && is_space(src[a]) { a += 1 }
+    while b > a && is_space(src[b - 1]) { b -= 1 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        let nl = std.bytes.find_byte(src, i, b, '\n')
+        let end = if nl > i && src[nl - 1] == '\r' { nl - 1 } else { nl }
+        out.push_bytes(src[i..end])
+        i = if nl < b { nl + 1 } else { b }
+    }
+    out.into_vec()
+}
+
+/// Bytes as text, lower case in ASCII. Bytes that are not UTF-8 are replaced.
+priv fn lower_text(v: [u8], from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        out.push_byte(std.text.ascii_lower(v[i]))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The first word of a value, lower case: "Base64 " gives "base64".
+priv fn first_token(v: [u8]) -> str {
+    let a: u64 = 0
+    while a < v.len() && is_space(v[a]) { a += 1 }
+    let b = a
+    while b < v.len() && !is_space(v[b]) && v[b] != ';' && v[b] != '(' { b += 1 }
+    lower_text(v, a, b)
+}
+
+/// The number a value starts with, 0 when it starts with none. Stops before it can overflow.
+priv fn leading_number(v: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < v.len() && is_space(v[i]) { i += 1 }
+    let n: u64 = 0
+    let digits: u64 = 0
+    while i < v.len() && v[i] >= '0' && v[i] <= '9' && digits < 18 {
+        n = n * 10 + (v[i] - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    n
+}
+
+/// The first `<id>` of a value, without the brackets. A value without brackets is the id.
+priv fn first_id(v: [u8]) -> str {
+    let n = v.len()
+    let open = std.bytes.find_byte(v, 0, n, '<')
+    if open < n {
+        let close = std.bytes.find_byte(v, open + 1, n, '>')
+        return std.text.from_utf8_lossy(std.bytes.trim_ascii(v[open + 1..close]))
+    }
+    // No brackets: the first word.
+    let a: u64 = 0
+    while a < n && is_space(v[a]) { a += 1 }
+    let b = a
+    while b < n && !is_space(v[b]) { b += 1 }
+    std.text.from_utf8_lossy(v[a..b])
+}
+
+/// Every `<id>` of a value, in order, without the brackets.
+priv fn push_ids(v: [u8], mut out: Vec<str>) {
+    let n = v.len()
+    let at: u64 = 0
+    while at < n {
+        let open = std.bytes.find_byte(v, at, n, '<')
+        if open >= n { break }
+        let close = std.bytes.find_byte(v, open + 1, n, '>')
+        let id = std.bytes.trim_ascii(v[open + 1..close])
+        if id.len() > 0 { out.push(std.text.from_utf8_lossy(id)) }
+        at = if close < n { close + 1 } else { n }
+    }
+}
+
+/// One `name=value` of a structured header. `name` is lower case and keeps the RFC 2231
+/// marks ("filename*0*"); `value` is raw, without its quotes.
+priv struct Param {
+    name: str
+    value: Vec<u8>
+}
+
+/// Reads "token; name=value; name=\"value\"": returns the token in lower case and appends
+/// the parameters to `out`.
+priv fn read_params(v: [u8], mut out: Vec<Param>) -> str {
+    let n = v.len()
+    let token = first_token(v)
+    let at = std.bytes.find_byte(v, 0, n, ';')
+    while at < n {
+        // At a ';' or at the start of a parameter.
+        while at < n && (v[at] == ';' || is_space(v[at])) { at += 1 }
+        if at >= n { break }
+        let name_from = at
+        while at < n && v[at] != '=' && v[at] != ';' { at += 1 }
+        let name_to = at
+        while name_to > name_from && is_space(v[name_to - 1]) { name_to -= 1 }
+        if at >= n || v[at] == ';' { continue }
+        at += 1
+        while at < n && is_space(v[at]) { at += 1 }
+        let value = std.bytes.Bytes.new()
+        if at < n && v[at] == '"' {
+            at += 1
+            while at < n && v[at] != '"' {
+                // A backslash quotes a quote or a backslash. Before anything else it is
+                // kept, because Windows paths are written without doubling it.
+                if v[at] == '\\' && at + 1 < n && (v[at + 1] == '"' || v[at + 1] == '\\') { at += 1 }
+                value.push_byte(v[at])
+                at += 1
+            }
+            if at < n { at += 1 }
+            while at < n && v[at] != ';' { at += 1 }
+        } else {
+            let value_from = at
+            while at < n && v[at] != ';' { at += 1 }
+            let value_to = at
+            while value_to > value_from && is_space(v[value_to - 1]) { value_to -= 1 }
+            value.push_bytes(v[value_from..value_to])
+        }
+        if name_to > name_from {
+            out.push(Param { name: lower_text(v, name_from, name_to), value: value.into_vec() })
+        }
+    }
+    token
+}
+
+priv fn find_param(params: Vec<Param>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < params.len() {
+        if params[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    255
+}
+
+/// Appends `v[from..]` to `out` with its %XX escapes decoded.
+priv fn push_percent_decoded(v: [u8], from: u64, mut out: std.bytes.Bytes) {
+    let n = v.len()
+    let i = from
+    while i < n {
+        if v[i] == '%' && i + 2 < n && hex_value(v[i + 1]) != 255 && hex_value(v[i + 2]) != 255 {
+            out.push_byte(hex_value(v[i + 1]) * 16 + hex_value(v[i + 2]))
+            i += 3
+        } else {
+            out.push_byte(v[i])
+            i += 1
+        }
+    }
+}
+
+/// Splits the start of an extended value, "charset'language'rest": returns the charset and
+/// where the rest starts. A value without the two quotes has no charset and starts at 0.
+priv fn extended_start(v: [u8]) -> (str, u64) {
+    let n = v.len()
+    let q1 = std.bytes.find_byte(v, 0, n, '\'')
+    if q1 >= n { return ("", 0) }
+    let q2 = std.bytes.find_byte(v, q1 + 1, n, '\'')
+    if q2 >= n { return ("", 0) }
+    (lower_text(v, 0, q1), q2 + 1)
+}
+
+/// The bytes of parameter `name` and the charset they are in ("" when the parameter names
+/// none). Looks for the RFC 2231 forms first ("name*", then the pieces "name*0", "name*1*",
+/// ...), then for the plain one. The last value says whether a charset form was used.
+priv fn param_bytes(params: Vec<Param>, name: str) -> Option<(Vec<u8>, str, bool)> {
+    let key = name.clone()
+    key.push("*")
+    if find_param(params, key) is .Some(i) {
+        let v: [u8] = params[i].value
+        let (charset, from) = extended_start(v)
+        let raw = std.bytes.Bytes.new()
+        push_percent_decoded(v, from, mut raw)
+        return .Some((raw.into_vec(), charset, true))
+    }
+    let raw = std.bytes.Bytes.new()
+    let charset = ""
+    let piece: u64 = 0
+    let any_encoded = false
+    while piece < 1000 {
+        let plain = "${name}*${piece}"
+        let encoded = "${name}*${piece}*"
+        if find_param(params, encoded) is .Some(i) {
+            let v: [u8] = params[i].value
+            let from: u64 = 0
+            if piece == 0 {
+                let (cs, start) = extended_start(v)
+                charset = cs
+                from = start
+            }
+            push_percent_decoded(v, from, mut raw)
+            any_encoded = true
+        } else if find_param(params, plain) is .Some(i) {
+            raw.push_bytes(params[i].value)
+        } else {
+            break
+        }
+        piece += 1
+    }
+    if piece > 0 { return .Some((raw.into_vec(), charset, any_encoded)) }
+    if find_param(params, name) is .Some(i) { return .Some((params[i].value.clone(), "", false)) }
+    .None
+}
+
+/// The value of parameter `name` as text. A value in an RFC 2231 charset form is decoded
+/// from that charset; any other may hold RFC 2047 encoded words or raw 8-bit text, as mail
+/// programs write them.
+priv fn param_text(params: Vec<Param>, name: str) -> Option<str> {
+    let .Some(found) = param_bytes(params, name) else { return .None }
+    if found.2 { return .Some(decode_text(found.0, found.1)) }
+    .Some(decode_words(found.0))
+}
+
+priv fn read_content_type(v: [u8], mut e: Entity) {
+    let params: Vec<Param> = []
+    e.kind = read_params(v, mut params)
+    if std.bytes.find_byte(e.kind, 0, e.kind.len(), '/') >= e.kind.len() {
+        // "Content-Type: text" and the like say nothing that can be used.
+        e.kind = ""
+    }
+    // Gmail writes a long boundary in pieces: boundary*0=...; boundary*1=...
+    if param_bytes(params, "boundary") is .Some(found) { e.boundary = found.0.clone() }
+    if param_bytes(params, "charset") is .Some(found) { e.charset = first_token(found.0) }
+    if param_text(params, "name") is .Some(name) { e.type_name = name }
+}
+
+priv fn read_disposition(v: [u8], mut e: Entity) {
+    let params: Vec<Param> = []
+    let token = read_params(v, mut params)
+    e.disposition = if token == "attachment" { "attachment" } else if token == "inline" { "inline" } else { "" }
+    if param_text(params, "filename") is .Some(name) { e.file_name = name }
+}

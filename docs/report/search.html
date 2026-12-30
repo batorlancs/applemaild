@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>applemaild search verdict</title>
+<meta name="claude:search" content="A short, phone-friendly verdict on how well applemaild's search finds the right email. Bars compare the new search with the old one, SQLite, a plain scan and an Apple Mail MCP rule, as a person types and as an agent asks, by kind of question, with speed and weak spots. One narrow column of cards; companion to the speed verdict.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Schibsted+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+<style>
+/* Figures: bench/find/results/*.json (the `test` half), written into DATA below. */
+:root {
+  --bg: #f1f3f6;
+  --surface: #ffffff;
+  --ink: #171a1f;
+  --muted: #5b6470;
+  --line: #dde2e8;
+  --accent: #1b64be;
+  --soft: #e8eef7;
+  --track: #eef1f5;
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --neutral: #8a929c;
+  --good: #0aac23;
+  --warn: #c98a00;
+  --display: "Schibsted Grotesk", "IBM Plex Sans", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #101214; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #2e3238;
+    --accent: #6aabf1; --soft: #1f2732; --track: #24272b; --series-1: #338ced; --series-2: #e76624;
+    --series-3: #00a888; --neutral: #7d8590; --warn: #fbb315; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #101214; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #2e3238;
+  --accent: #6aabf1; --soft: #1f2732; --track: #24272b; --series-1: #338ced; --series-2: #e76624;
+  --series-3: #00a888; --neutral: #7d8590; --warn: #fbb315; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 16px/1.5 var(--body); }
+main { max-width: 40rem; margin: 0 auto; padding: 1.5rem 1rem 3.5rem; display: flex; flex-direction: column; gap: 2.25rem; }
+h1, h2, h3 { font-family: var(--display); text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(1.7rem, 7vw, 2.3rem); line-height: 1.1; font-weight: 700; }
+h2 { font-size: 1.35rem; line-height: 1.2; font-weight: 600; }
+h3 { font-size: 1.08rem; line-height: 1.25; font-weight: 600; }
+p { margin: 0; }
+a { color: var(--accent); }
+code, .num { font-family: var(--mono); font-size: 0.92em; font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); }
+.small { font-size: 0.88rem; }
+header, section { display: flex; flex-direction: column; gap: 0.9rem; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; display: flex; flex-direction: column; gap: 0.75rem; }
+.stack { display: flex; flex-direction: column; gap: 0.75rem; }
+
+/* Pills: state is said in words and carries a mark, never colour alone. */
+.pill { display: inline-flex; align-items: center; gap: 0.4rem; align-self: flex-start; padding: 0.2rem 0.65rem; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-size: 0.85rem; font-weight: 500; }
+.pill svg { width: 0.95rem; height: 0.95rem; flex: none; }
+.pill.good svg { color: var(--good); }
+.pill.star { background: var(--soft); border-color: transparent; }
+.pill.star svg { color: var(--accent); }
+.pill.warn svg { color: var(--warn); }
+.pill.no svg { color: var(--neutral); }
+
+/* Verdict rows */
+.verdict { display: flex; flex-direction: column; gap: 0; padding: 0; overflow: hidden; }
+.verdict > div { padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.15rem; border-top: 1px solid var(--line); }
+.verdict > div:first-child { border-top: 0; }
+.verdict b { font: 600 1.55rem/1.15 var(--display); letter-spacing: -0.01em; }
+.verdict span { font-size: 0.95rem; }
+.verdict em { font-style: normal; font-size: 0.82rem; color: var(--muted); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; font-size: 0.86rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
+.legend i { width: 1.1rem; height: 0.75rem; border-radius: 3px; display: inline-block; }
+.bars { display: flex; flex-direction: column; gap: 0.8rem; }
+.row { display: flex; flex-direction: column; gap: 0.3rem; }
+.lab { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem; font-size: 0.9rem; }
+.lab .num { white-space: nowrap; }
+.new .lab { font-weight: 600; }
+.track { position: relative; height: 14px; background: var(--track); border-radius: 0 4px 4px 0; overflow: hidden; }
+.track i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 4px 4px 0; background: var(--neutral); }
+.new .track i { background: var(--series-1); }
+.track i.more { opacity: 0.42; }
+.kind { padding-top: 0.9rem; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 0.5rem; }
+.kind:first-child { border-top: 0; padding-top: 0; }
+.kind .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.4rem 0.75rem; }
+.kind .pill { align-self: center; }
+.kind q { font-family: var(--mono); font-size: 0.86rem; quotes: none; }
+.ask { font: 500 0.95rem/1.5 var(--mono); background: var(--soft); border-radius: 8px; padding: 0.7rem 0.8rem; overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; }
+.fact { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 0.8rem 0.9rem; display: flex; flex-direction: column; gap: 0.2rem; }
+.fact b { font: 500 1.4rem/1.15 var(--mono); }
+.fact span { font-size: 0.86rem; color: var(--muted); }
+ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+footer { font-size: 0.86rem; color: var(--muted); display: flex; flex-direction: column; gap: 0.5rem; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <span class="pill good"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>Verdict: good, with one weak spot</span>
+  <h1>The new search finds two to three times as many of the mails you look for</h1>
+  <p>I hid 261 invented mails among your 63,171 real ones and asked for them in ten different ways. "Found" means that the right mail is in the first 10 results.</p>
+  <div class="card verdict" id="verdict"></div>
+</header>
+
+<section>
+  <h2>Every search, side by side</h2>
+  <p>Out of 100 questions, how many found the right mail. Longer is better.</p>
+  <div class="legend"><span><i style="background:var(--series-1)"></i>as a person types it</span><span><i style="background:var(--series-1);opacity:.42"></i>gained when an agent asks in several ways</span></div>
+  <div class="card"><div class="bars" id="engines"></div></div>
+</section>
+
+<section>
+  <h2>What agents should do</h2>
+  <p>Ask in several ways in one request, separated by a bar, with the words the sender would have used and in every language of the mailbox:</p>
+  <div class="ask">dentist bill | dental invoice | zahnarzt rechnung | fogorvos számla</div>
+  <p>This lifts the new search from 63 to 82 of 100, and it still takes about 2 ms. The mail tool now tells every agent to do it, so you do not have to.</p>
+</section>
+
+<section>
+  <h2>What it finds, by kind of question</h2>
+  <p>Grey is the old search, blue is the new one. The pale part is what an agent adds.</p>
+  <div class="card" id="kinds"></div>
+</section>
+
+<section>
+  <h2>On your real mail</h2>
+  <p>200 questions made from the words of 200 of your own messages, picked at random by a script. These are easier, since the words are really in the mail.</p>
+  <div class="card"><div class="bars" id="real"></div></div>
+</section>
+
+<section>
+  <h2>Speed and cost</h2>
+  <div class="facts" id="facts"></div>
+</section>
+
+<section>
+  <h2>What I tried and left out</h2>
+  <div class="card">
+    <span class="pill no"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8h9"/></svg>Search by meaning, with a language model on this Mac</span>
+    <p id="model"></p>
+    <p class="muted small">I tried one small model. A larger one may do better, at a higher cost.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Where it is still weak, and how sure this is</h2>
+  <div class="card">
+    <ul>
+      <li><b>Vague descriptions.</b> If you only remember what a mail was about and none of its words, it is found 1 time in 4, even with an agent's phrasings. In this test the agent asked once; a real one can look at the results and ask again.</li>
+      <li><b>It is an order, not a full list.</b> A word that appears once in a very long mail can land far down. For every message with a word, use <code>in=all</code>.</li>
+      <li><b>The test is small.</b> 120 questions mean about 9 points of doubt either way, and one kind has 12 questions. The gap between old and new is far larger than that; the small steps are not proof.</li>
+      <li><b>The Apple Mail MCP row is its search rule, rebuilt by me,</b> not the server itself. Its rule needs your words next to each other, in that order.</li>
+      <li><b>A language model wrote the invented mails, the questions and the agent's phrasings.</b> It did not see the search engines or your mail.</li>
+    </ul>
+  </div>
+</section>
+
+<footer>
+  <p>Measured on 30 December 2026 on an Apple M4. The settings were chosen on one half of the questions, and these results are from the other half.</p>
+  <p>How fast the rest of the server is: <a href="https://claude.ai/artifact/H2wx4Bgs8AXARRaYMNvv5d">the speed verdict</a>.</p>
+</footer>
+</main>
+<script>
+{
+const CHECK = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>';
+const STAR = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.3l2 4.3 4.7.6-3.5 3.2.9 4.7L8 11.8l-4.1 2.3.9-4.7L1.3 6.2 6 5.6z"/></svg>';
+const NEXT = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>';
+const DASH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8h9"/></svg>';
+
+const DATA = {"asked": {"apple-mail-mcp": 8, "plain-scan": 31, "sqlite-now": 20, "sqlite-best-all": 28, "sqlite-best-any": 52, "blood-words": 51, "blood-forms": 58, "blood": 63}, "agent": {"apple-mail-mcp": 25, "plain-scan": 48, "sqlite-now": 49, "sqlite-best-any": 73, "blood": 82}, "real": {"plain-scan": 60, "sqlite-now": 42, "sqlite-best-any": 72, "blood": 83}, "model": {"blood": 63, "model": 45, "blood+model": 64, "agent+blood": 82, "agent+blood+model": 81}, "kinds": {"exact": [100, 92, 100, 100], "sender": [83, 92, 100, 100], "part": [0, 17, 75, 83], "form": [17, 42, 92, 92], "typo": [0, 83, 100, 100], "synonym": [0, 42, 0, 50], "meaning": [0, 8, 8, 25], "cross": [0, 42, 0, 75], "file": [0, 25, 100, 100], "mixed": [0, 50, 58, 92]}, "realKinds": {"rare": [75, 80], "common": [62, 75], "subject": [70, 82], "typo": [0, 90], "part": [0, 88]}, "ms": {"apple-mail-mcp": 150.9, "plain-scan": 212.51, "sqlite-now": 0.11, "sqlite-best-all": 0.14, "sqlite-best-any": 1.61, "blood-words": 0.05, "blood-forms": 0.12, "blood": 0.51}, "msAgent": 1.9};
+const WARN = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l6.3 11.3H1.7zM8 6.5v3.2M8 11.7v.1"/></svg>';
+const at = id => document.getElementById(id);
+const { asked, agent, real, model, kinds, realKinds, ms, msAgent } = DATA;
+const times = (a, b) => (Math.round(a / b * 10) / 10) + "×";
+const row = (name, typed, more, isNew) => `<div class="row ${isNew ? "new" : ""}"><div class="lab"><span>${name}</span><span class="num">${typed}${more == null ? "" : " → " + more}</span></div><div class="track">${more == null ? "" : `<i class="more" style="width:${more}%"></i>`}<i style="width:${typed}%"></i></div></div>`;
+
+at("verdict").innerHTML = `
+  <div><b>${asked.blood} of 100 found, before ${asked["sqlite-now"]}</b><span>when you type a question yourself</span><em>${times(asked.blood, asked["sqlite-now"])} as many as the old search.</em></div>
+  <div><b>${agent.blood} of 100 found, before ${agent["sqlite-now"]}</b><span>when an agent asks the same in several ways</span><em>The rule of the other Apple Mail MCP finds ${agent["apple-mail-mcp"]} with the same help, and ${asked["apple-mail-mcp"]} without.</em></div>
+  <div><b>${ms.blood.toFixed(1)} ms</b><span>for a typed question, about ${Math.round(msAgent)} ms for an agent's</span><em>Far below the 100 ms a person starts to notice.</em></div>`;
+
+at("engines").innerHTML = [
+  ["New search, written in Blood", "blood"], ["SQLite, any word, best first", "sqlite-best-any"], ["Old search: SQLite, every word, newest first", "sqlite-now"],
+  ["Plain scan for every word", "plain-scan"], ["Apple Mail MCP's rule: the exact phrase", "apple-mail-mcp"],
+].map(([n, k]) => row(n, asked[k], agent[k], k === "blood")).join("");
+
+const KINDS = [
+  ["exact", "Words from the mail", "book club salt roads"], ["sender", "Who sent it", "hannah expenses"], ["file", "Name of the attachment", "roadmap xlsx"],
+  ["typo", "Typing mistakes", "paper lantrens postponed"], ["form", "Other forms of the word", "bumper scratches"], ["part", "Part of a word or number", "5582"],
+  ["mixed", "A long, wordy request", "what did priya write about staying at her cousin's place in india"], ["cross", "In another language", "high school reunion, for a Hungarian mail"],
+  ["synonym", "Other words for it", "dentist bill, for a mail that says invoice"], ["meaning", "A vague description", "who wanted to buy my bike"],
+];
+at("kinds").innerHTML = KINDS.map(([k, name, ex]) => {
+  const [oldT, oldA, newT, newA] = kinds[k];
+  const p = newT >= 75 ? ["good", CHECK, "Good"] : newA >= 75 ? ["star", STAR, "Good with an agent"] : ["warn", WARN, newA >= 50 ? "Found half the time" : "Weak"];
+  return `<div class="kind"><div class="top"><h3>${name}</h3><span class="pill ${p[0]}">${p[1]}${p[2]}</span></div><q class="muted">${ex}</q>${row("Old", oldT, oldA)}${row("New", newT, newA, true)}</div>`;
+}).join("");
+
+const RK = { rare: "Rare words", common: "Common words", subject: "Subject and sender", typo: "One typing mistake", part: "Part of a word" };
+at("real").innerHTML = row("New search, all 200", real.blood, null, true) + row("Old search, all 200", real["sqlite-now"]) +
+  `<hr style="width:100%;border:0;border-top:1px solid var(--line);margin:0">` +
+  Object.entries(realKinds).map(([k, [o, n]]) => `<div class="stack" style="gap:.35rem">${row(RK[k] + ", new", n, null, true)}${row(RK[k] + ", old", o)}</div>`).join("");
+
+at("facts").innerHTML = [
+  [ms.blood.toFixed(1) + " ms", "for a typed question; the slowest tenth takes over 2.5 ms"], [msAgent + " ms", "for an agent's question, asked in 4 ways on average"],
+  ["0.8 s", "to build the index over all your mail, beside the running server"], ["560 MB", "of memory for the whole server. This is the price: the index lives in memory"],
+].map(([b, s]) => `<div class="fact"><b>${b}</b><span>${s}</span></div>`).join("");
+
+at("model").textContent = `Alone it found ${model.model} of 100, fewer than the word search. Added to an agent's question it gave ${model["agent+blood+model"]} instead of ${model["agent+blood"]}. It would also have to read every mail first, about 13 minutes here. An agent that asks in several ways does the job better.`;
+}
+</script>
+</body>
+</html>
