@@ -4,12 +4,15 @@ Two programs from one binary, and three places data lives.
 
 ```
 Mail.app ──writes──▶ ~/Library/Mail/V10 (index + message files)      never written by us
-                          │ read-only
-        ┌─────────────────┴──────────────────┐
-  applemaild serve                      applemaild index
-  picture of the index in memory        reads message files, writes the store
-  HTTP + MCP on 127.0.0.1               started by serve when mail changes, then exits
-        └──────────reads──▶ store.db ◀──writes──┘      ~/Library/Application Support/applemaild
+   ▲                      │ read-only
+   │ actions, send       ├─────────────────────────┐
+   │ (real mailbox,      ▼                         ▼
+   │  scoped tokens)  applemaild serve      applemaild index
+   │                   picture in memory    reads message files, writes the index
+   └────────────────── HTTP + MCP on 127.0.0.1  started by serve when mail changes, exits
+                          │ reads/writes
+                          ▼
+                       store.db  (index + drafts)   ~/Library/Application Support/applemaild
 ```
 
 ## The files of `server/`
@@ -21,19 +24,20 @@ In reading order:
 | `main.blood` | arguments, `serve`, `index`, the threads |
 | `snapshot.blood` | Mail's index loaded into memory, ids, mailbox roles |
 | `state.blood` | what the server holds; when to load again, what changed (`diff`), what is asked of Mail unprompted |
-| `door.blood` | who may ask: the token, the host name, no web pages |
+| `door.blood` | who may ask: the three token levels (`read`, `actions`, `send`), the host name, no web pages |
 | `api.blood` | the routes and what answers each, lists of messages and conversations |
 | `filter.blood` | the query string: which messages match, what an id names, where a page starts |
 | `render.blood`, `json.blood` | the JSON of a message, a conversation, a mailbox, changes, health; small JSON writers |
 | `message.blood`, `paths.blood` | one message: its file, text, files |
 | `live.blood` | `/v1/events`, and the tick that follows Mail and tells the listeners |
 | `wal.blood` | tells Mail's own notes from a write that matters, by the pages in the write-ahead log |
-| `store.blood` | applemaild's own store and the indexer |
+| `store.blood` | applemaild's own store: the search index and drafts; the indexer |
 | `datadir.blood` | the rest of applemaild's own folder: the token, Google's permission, copies of files |
 | `find.blood`, `findserve.blood` | the ranked search: its index and matching; the worker that builds it, and its answer |
 | `search.blood`, `text.blood` | exact search over the store, snippets; folding, hashing, query values |
-| `mcp.blood` | the same reads as MCP tools |
-| `mailapp.blood` | the only file that talks to Mail.app |
+| `writes.blood` | reversible actions, drafts, the job queue and the write worker |
+| `mcp.blood` | the same reads as MCP tools, plus action/draft tools for a stronger token, send only with the dangerous flag |
+| `mailapp.blood` | the only file that talks to Mail.app: reading help outside `@writes`, actions and send inside it |
 | `google.blood`, `googleallow.blood` | asks Google whether there is new Gmail, and the command that allows it (`google.md`) |
 | `findlab.blood` | `try-find`: runs the ranked search for `bench/find` |
 
@@ -63,6 +67,21 @@ In reading order:
   change between its first event and the next. A client that does not read is cut off at 1 MB.
 - **Mail.app** (`server/mailapp.blood`): the only file that talks to it. Start hidden, check for
   new mail, save one attachment. Only for the real mailbox, never for a folder given with `--mail`.
+- **Changes** (`server/writes.blood`): actions, drafts and sending. A route checks the request
+  (`plan_action` for an action), queues a job under the state mutex and answers 202. A second
+  thread (`run_writes`) takes the jobs in the order they came and asks Mail one thing at a time,
+  with `osascript` and a 30 s limit, outside the mutex. An action is queued by the message's
+  lasting id and planned again when its turn comes, because a move gives the message a new row in
+  Mail; when Mail does not know the row yet, nothing was changed and the job asks again, for up
+  to 4 s. No answer in time is `unknown` and is never asked twice. A job's error is one of
+  applemaild's own sentences, picked by AppleScript's error number: never Mail's words, which
+  can name a mailbox or an address. Drafts are the `drafts` table of `store.db`, opened by
+  `open_drafts`, which never empties the index; a send that the server did not see end becomes
+  `unknown` at the next start. Trash and archive are moves, never `delete`. What Mail's scripting
+  cannot really do on Gmail is refused and not tried: `plan_action` and the rest after a restore
+  (`rest_left`) hold what was measured. MCP shows actions
+  and drafts only to an `actions` token, and sending only to a `send` token when the server has
+  `--dangerously-allow-mcp-send`.
 
 ## index
 
@@ -83,7 +102,8 @@ that kills it, so one bad message cannot stop the index for good.
 - **Ids from the Message-ID header**: Mail's row numbers are not stable, and its Exchange store
   will be rebuilt when Microsoft retires EWS in 2027.
 - **The store is an index, not a copy**: Mail stays the one place mail lives. Delete `store.db`
-  and it is rebuilt in about 15 s.
+  and the index is rebuilt in about 15 s. Drafts are the one thing kept only there, so deleting
+  `store.db` deletes them too; they are never written to Mail's Drafts.
 
 ## Staying in step with Mail
 

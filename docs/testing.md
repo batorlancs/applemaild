@@ -1,14 +1,15 @@
 # Testing
 
 Each layer answers a different question. `just check-all` runs the first three, which need no real
-mail; `just all` adds the fourth.
+mail; `just all` adds the fourth. The fifth changes mail and is run by hand.
 
 | Layer | Command | Runs on | Answers |
 | --- | --- | --- | --- |
 | Unit tests | `just test` | invented strings | does this function do what it says, and never trap on garbage |
-| Guard | `just guard` | the source | can anything here change mail |
+| Guard | `just guard` | the source | can anything here change mail outside the named places |
 | End to end | `just e2e` | an invented Mail folder | is every answer of every route right |
 | Real mailbox | `just e2e-real` | your mail, read-only | do the rules hold on real data, and is it fast |
+| Changes, live | `just e2e-writes-live ADDRESS` | one account of yours, by hand | does Mail really do it: marks, Trash, sending |
 | Benchmarks | `just bench` | your mail | how fast, and against the other servers |
 | Search quality | `just find` | invented mail | does the search find the right message |
 
@@ -19,9 +20,9 @@ and damaged input must never trap, because a trap ends the process.
 
 ## End to end on invented mail
 
-`just e2e` runs four scripts beside each other, each on free ports: `e2e-routes` (`run.py`),
-`e2e-sync`, `e2e-live` and `e2e-google`. Each is a recipe of its own. The invented mail is built
-again when `build.py` or `storelib.py` is newer than it.
+`just e2e` runs five scripts beside each other, each on free ports: `e2e-routes` (`run.py`),
+`e2e-sync`, `e2e-live`, `e2e-google` and `e2e-writes`. Each is a recipe of its own. The invented
+mail is built again when `build.py` or `storelib.py` is newer than it.
 
 `tests/fixtures/build.py` writes a folder with the layout of `~/Library/Mail/V10` (index,
 message files, attachment folders, the account store) and `expected.json`, the truth about every
@@ -47,6 +48,29 @@ another sequence, `--steps N` a longer one. It also adds hundreds of messages a 
 server reads, and checks that none is ever shown without its subject or sender. That bug was found
 with the first real mails, not with the invented ones.
 
+## Tokens, actions, drafts and sending
+
+Three layers, because the last step, Mail doing it, cannot run on invented mail.
+
+- **Unit tests** (`server/writes_tests.blood`, `server/door_tests.blood`): what Mail would be
+  asked for every action on a Gmail-shaped and a folder-shaped account (`plan_action`), that
+  nothing but the five harmless verbs can come out of it, the order and the limits of the job
+  queue, what counts as an address, what is kept of an AppleScript error, the three token levels.
+- **`just e2e-writes`** (`tests/e2e/writes.py`) starts the server on the invented folder with
+  three tokens. Each level reaches only its routes; drafts are made, changed and deleted with
+  revision checks and stay over a restart; every refusal of an action or a send comes in its
+  order, and the last one is `not_real_mailbox`, so no job is ever queued and Mail is never
+  asked; an interrupted send is `unknown` after a restart and cannot be sent twice; MCP lists
+  action and draft tools only for an actions token, and the send tool only with
+  `--dangerously-allow-mcp-send` and a send token.
+- **`just e2e-writes-live ADDRESS`** (`tests/e2e/writes_live.py`) is the only test in which Mail
+  changes anything, and so it is **not part of `just all`**. It needs the address of one account
+  that is yours to test with, and touches nothing else: it marks, flags and trashes the oldest
+  message of that account's inbox and puts it back, checks that a sender Mail does not have
+  sends nothing, and sends one mail from the account to itself, which it then reads back. It
+  runs a server of its own with a folder of its own. Run it after a change to
+  `server/writes.blood` or to the `@writes` block, and after a macOS update.
+
 ## The ping from Google
 
 `tests/e2e/google.py` runs a pretend Google that is slow, busy, forgetful or hostile on demand. It
@@ -71,7 +95,8 @@ it prints only how many arrived.
 ## What tests must not do
 
 - Print or store anything from real mail: no subject, address, name or text.
-- Talk to Mail.app, other than by hand for the attachment download (see `docs/findings.md`).
+- Talk to Mail.app. Every test in `just all` uses `--mail` or `--no-mail` and never reaches
+  Mail. The one exception is `just e2e-writes-live`, by hand, on the one account it is given.
 - Write under `~/Library/Mail`.
 
 ## Benchmarks

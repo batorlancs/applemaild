@@ -64,10 +64,25 @@ fn plain_address(address: str) -> bool {
     true
 }
 
-/// The token a request must bring, from `token` in applemaild's own folder. Made at the first
-/// start: 32 random bytes as hex, in a file and a folder only this user can read.
-pub fn own_token(data_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let path = "${data_dir}/token"
+/// The file for one token level: read is the plain token, and the stronger ones have their own
+/// files so they are made only when someone asks for them.
+pub fn token_file(data_dir: str, level: u8) -> str {
+    if level == 2 { "${data_dir}/token-send" }
+    else if level == 1 { "${data_dir}/token-actions" }
+    else { "${data_dir}/token" }
+}
+
+/// A token that was kept for this level, or "" when nobody made one.
+pub fn kept_token(data_dir: str, level: u8) -> str needs { std.sys.Fs } {
+    let path = token_file(data_dir, level)
+    let kept = try { std.sys.Fs.read_text(path)?.trim().clone() } catch { _ => "" }
+    if kept.len() >= 32 { kept } else { "" }
+}
+
+/// The token for a level, made at the first ask: 32 random bytes as hex, in a file and a folder
+/// only this user can read.
+pub fn own_token(data_dir: str, level: u8) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = token_file(data_dir, level)
     if std.sys.Fs.exists(path)? {
         let kept = (std.sys.Fs.read_text(path) ?? "").trim().clone()
         if kept.len() >= 32 { return kept }

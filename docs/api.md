@@ -1,15 +1,26 @@
 # API
 
-`http://127.0.0.1:8025`, this Mac only. JSON, UTF-8. Everything is `GET` except the two `POST`
-routes at the end, and nothing changes mail. An error is `{"error": {"code", "message"}}` with
-status 400, 401, 403, 404, 409 or 503. Dates are Unix seconds.
+`http://127.0.0.1:8025`, this Mac only. JSON, UTF-8. Reads are `GET`. The routes that change
+something are named below: reversible actions, drafts, sending, and the two older `POST`s
+(`/v1/refresh`, `/mcp`). An error is `{"error": {"code", "message"}}` with status 400, 401, 403,
+404, 409, 500 or 503. Dates are Unix seconds.
 
 ## Who may ask
 
-Every request, `/mcp` and `/v1/health` too, needs `Authorization: Bearer <token>`. The server
-makes the token at its first start, in `token` in its own folder (`~/Library/Application
-Support/applemaild`, for this user only). `applemaild token` prints it, `applemaild token
---header` as a JSON object of headers. To change it, delete the file and start the server again.
+Every request, `/mcp` and `/v1/health` too, needs `Authorization: Bearer <token>`. There are
+three levels, strongest last; a stronger token may do everything a weaker one may:
+
+| Scope | Token file | May |
+| --- | --- | --- |
+| `read` (default) | `token` | every GET route, events, MCP read tools |
+| `actions` | `token-actions` | read, plus reversible actions and drafts (REST and MCP) |
+| `send` | `token-send` | actions, plus sending a draft |
+
+They live in applemaild's folder (`~/Library/Application Support/applemaild`, for this user
+only). The server makes the read token at its first start. `applemaild token` prints it;
+`--scope actions` or `--scope send` makes that token at the first ask. `--header` writes a JSON
+object of headers instead. The server reads the token files when it starts, so **start it again
+after making a stronger token**. To change a token, delete its file and start the server again.
 
 ```
 curl -H "Authorization: Bearer $(applemaild token)" 127.0.0.1:8025/v1/health
@@ -18,11 +29,13 @@ curl -H "Authorization: Bearer $(applemaild token)" 127.0.0.1:8025/v1/health
 | Answer | When |
 | --- | --- |
 | **401** `no_token` | the token is missing or wrong |
+| **403** `token_scope` | the token is valid but not strong enough for this route |
 | **403** `wrong_host` | `Host` is not `127.0.0.1` or `localhost` with the port |
 | **403** `from_a_page` | the request has an `Origin`: it comes from a web page |
 
 This keeps out web pages, other users of the Mac and sandboxed apps. It does not stop a program
 that runs as you and looks for the token: that program could read `store.db` beside it as well.
+A token file itself is readable only by you.
 
 ## Ids
 
@@ -52,7 +65,15 @@ that runs as you and looks for the token: that program could read `store.db` bes
 | `/v1/changes?since=N` | `revision, reset, changes[]`: `revision, what (added, changed, removed), id` |
 | `/v1/events?since=N` | the same as `/v1/changes`, as a stream that stays open: see "Live updates" |
 | `POST /v1/refresh` | asks Mail to check for new mail now and loads its index again; `revision, asked_mail` |
-| `POST /mcp` | MCP (JSON-RPC 2.0): the same reads as tools for agents |
+| `POST /v1/actions` | queue one reversible action on a message; **202** `job` (scope `actions`) |
+| `/v1/drafts` | `drafts[]` (scope `actions`) |
+| `POST /v1/drafts` | create a draft in applemaild's store; **201** draft |
+| `/v1/drafts/{id}` | one draft |
+| `PATCH /v1/drafts/{id}?rev=N` | change a draft; `revision` goes up by one |
+| `DELETE /v1/drafts/{id}` | delete a draft that has not been sent |
+| `POST /v1/drafts/{id}/send?confirm=N` | queue sending a draft through Mail; **202** `job` (scope `send`) |
+| `/v1/jobs/{id}` | a queued Mail change: `id, kind, status, error` |
+| `POST /mcp` | MCP (JSON-RPC 2.0): tools for agents, following the token's scope |
 
 ## Health
 
@@ -162,17 +183,157 @@ changes; more is a `reset`. A comment line comes every 15 s: a client that hears
 should connect again. The token is needed as everywhere, so a browser's own `EventSource`, which
 can send no headers, cannot be used; `fetch`, `URLSession` and `curl -N` can.
 
+## Actions, drafts, jobs and sending
+
+These change things, so they need a token of the right scope. Mail.app is single-threaded and
+its AppleScript can wait; requests that ask it only queue work and answer **202** with a `job`
+id. One worker thread asks Mail one thing at a time, in order.
+
+### Reversible actions
+
+`POST /v1/actions` with scope `actions`:
+
+```json
+{"id": "<message id or rowid>", "action": "flag"}
+```
+
+`action` is `read`, `unread`, `flag`, `unflag`, `move`, `archive` or `trash`. `move` also
+needs `mailbox` (a mailbox `id` or `rowid` of the same account). `archive` and `trash` go to the
+account's archive or Trash mailbox. **Nothing is ever permanently deleted**: `trash` is a move
+to Trash, and there is no delete action.
+
+What is wrong with a request is said at once, and nothing is queued:
+
+| Answer | When |
+| --- | --- |
+| **400** `bad_request` | the body is not a JSON object, the action is not one of the seven, or `move` has no `mailbox` |
+| **404** `not_found` | no such message, or no such mailbox |
+| **400** `cross_account` | the mailbox is in another account |
+| **409** `already_there` | the message is already in that mailbox, in Trash, or in the archive |
+| **404** `no_destination` | the account has no Trash, or no archive mailbox |
+| **409** `not_possible` | Mail cannot do this on a Gmail account: see below |
+| **409** `too_soon` | the message came out of Gmail's Trash less than 3 minutes ago: see below; the message says how many seconds are left |
+| **409** `not_real_mailbox` | the server runs on a folder given with `--mail`, or with `--no-mail`; Mail is never asked |
+| **503** `busy` | 200 changes already wait for Mail |
+
+Otherwise the answer is **202** `{"job": N}`. Mail does a change in about 0.2 s, and it shows in
+the API about half a second after that, when Mail has written its index. A move gives the
+message a new `rowid`; its `id` stays. Several changes to one message can be asked at once: they
+run in order, and each looks the message up again when its turn comes. Mail must be running;
+applemaild does not start it for a change.
+
+**Gmail.** Gmail keeps every message in All Mail and files it under labels, which Mail shows as
+mailboxes. Through Mail, measured on a Gmail account (`docs/findings.md`):
+
+- `read`, `unread`, `flag`, `unflag` and `trash` work as everywhere.
+- `move` into a mailbox files the message under it, and it stays in the ones it was in: a
+  message moved from All Mail to the inbox is in the inbox again.
+- `archive` is refused with `not_possible`. Mail's scripting cannot take a message out of the
+  inbox: Mail shows it gone, and at its next exchange with Gmail, up to minutes later, it is back.
+- Out of Trash or Spam a message can be moved to All Mail only (`not_possible` otherwise), and
+  from there into a mailbox, 3 minutes later (`too_soon` before). Gmail drops a label that is
+  put on a message fresh out of Trash, a minute after Mail said it was done; after 3 minutes it
+  keeps it. The server only knows of the restores it did itself.
+
+Accounts with plain folders (Exchange, other IMAP) are moved the plain way. That path has unit
+tests but was not run against a live account.
+
+### Drafts
+
+Drafts live only in applemaild's `store.db`. They are never put in Mail's Drafts, and nothing is
+sent until someone sends one. They are in a table of their own, which a rebuild of the search
+index leaves alone.
+
+A draft is:
+
+`id, from, to, cc, bcc, subject, body, revision, state, error, created, updated`
+
+`from` is one address. `to`, `cc` and `bcc` are addresses separated by commas; the spaces around
+them are taken off. An address is the address alone (`a@example.com`): a name before it, angle
+brackets or anything outside ASCII is refused with **400**, when the draft is made and not only
+when it is sent. `from`, `to`, `cc`, `bcc` and `subject` must each be one line (no control
+characters, at most 4096 bytes); `body` is plain text of at most 1 MiB. There are no attachments
+yet. `GET /v1/drafts` lists newest first.
+
+- `POST /v1/drafts` takes any of `from, to, cc, bcc, subject, body` and makes a draft with
+  `revision: 1`, `state: "draft"`.
+- `PATCH /v1/drafts/{id}` changes the fields it is given and keeps the rest. With `?rev=N` it
+  refuses with **409** `stale` unless the draft is still at revision N. `revision` goes up by one.
+- `DELETE /v1/drafts/{id}` deletes it.
+
+Only a draft in state `draft` or `failed` can be changed or deleted; a sending, sent or unknown
+one refuses with **409** (`not_editable`, `not_deletable`). Changing a `failed` draft makes it a
+`draft` again.
+
+### Sending
+
+`POST /v1/drafts/{id}/send?confirm=N` needs scope `send`. What is refused, in this order:
+
+| Answer | When |
+| --- | --- |
+| **400** `confirm_required` | there is no `confirm` |
+| **409** `stale` | `confirm` is not the draft's current `revision`: it changed since it was read |
+| **409** `not_sendable` | the draft is already sending, sent or unknown |
+| **400** `bad_request` | the draft has no address in `to`, or none in `from` |
+| **409** `not_real_mailbox` | the server runs on a folder given with `--mail`, or with `--no-mail` |
+| **503** `busy` | 200 changes already wait for Mail |
+
+`from` is needed, and it must be an address of an account that is switched on in Mail. Mail
+would otherwise send from its default account without saying so; here the job fails instead and
+nothing is sent.
+
+An `Idempotency-Key` header names one send. The same key again, while the draft is sending or
+after it, answers **200** `{"duplicate": true, "draft": ...}` and sends nothing; so a client that
+did not hear the first answer can ask again.
+
+A queued send is **202** `{"job": N}` and the draft's state becomes `sending`. The worker asks
+Mail.app to send it through your own account (AppleScript, not SMTP). When Mail takes it, the job
+is `done` and the draft is `sent`: handed to Mail, which sends it and keeps the copy in Sent
+(about 2 s for Mail to take it, about 15 s until the copy shows in Sent). Whether it is delivered
+is Mail's and the mail server's matter. A job that `failed` sent nothing, and its draft can be
+changed and sent again.
+
+No answer within 30 s, or a server that stops during a send, leaves the job and the draft
+`unknown`: Mail may or may not have sent it. Nothing is tried again by itself; look in Mail's
+Sent before sending again. Mail must be running: applemaild does not start it for a send
+(`--keep-mail-running` keeps it running).
+
+**How the text arrives.** Mail treats text that a script gives it as a quotation (since macOS
+14; `docs/findings.md`). A reader that shows HTML, which is nearly every one, shows the text as
+it was written. The plain-text part of the same mail has `> ` before every line.
+
+### Jobs
+
+`GET /v1/jobs/{id}` gives `id, kind (action or send), status, error`. `status` is `queued`,
+`running`, `done`, `failed` or `unknown`. `error` says why in words of applemaild's own; it
+never has anything from a message, a mailbox name or an address in it. Jobs run one at a time,
+in the order they were asked. They live in memory only: the last 500 are kept, and after a
+restart their ids start again.
+
 ## MCP tools
 
-`mail_search`, `mail_list`, `mail_read`, `mail_conversation`, `mail_folders`, `mail_file`,
-`mail_status`. Lists come in the brief form. Connect a client that speaks MCP over HTTP to
-`http://127.0.0.1:8025/mcp`.
+Read tools, for every token: `mail_search`, `mail_list`, `mail_read`, `mail_conversation`,
+`mail_folders`, `mail_file`, `mail_status`. Lists come in the brief form. Connect a client that
+speaks MCP over HTTP to `http://127.0.0.1:8025/mcp`.
 
 The tools take the filters above as arguments. `mail_read` has `max_chars` (default 20,000);
 `mail_search` answers best match first and tells the agent to ask in several ways with `|`;
 `mail_file` answers with a path on disk, not bytes; `mail_folders` gives accounts and
 mailboxes in one call. A brief list entry is `id, date (ISO 8601), from, subject, in (role)`
 and `unread, flagged, files` only when set: about 200 bytes a message, a fifth of the full one.
+
+With an `actions` token, MCP also lists `mail_action`, `mail_drafts`, `mail_draft`,
+`mail_draft_new`, `mail_draft_edit`, `mail_draft_delete` and `mail_job`. They call the same
+paths as the REST routes and follow the same rules; a call that is refused comes back as a tool
+result with `isError: true`. A `read` token sees only the read tools, and its instructions say
+read-only.
+
+`mail_send_draft` (id, `confirm`, optional `key`) sends immediately. It is listed and callable
+only when **both** the token has scope `send` **and** the server was started with
+`--dangerously-allow-mcp-send`. That flag is off by default and prints a warning at start. It
+lets an MCP client send mail to real people without a person in between; agents must never turn
+it on themselves. Even then, sending on a test folder or with the wrong `confirm` is refused.
+Without the flag, no MCP token, not even a send one, can send; only REST can.
 
 ## Starting it
 
@@ -184,6 +345,13 @@ applemaild --no-mail            never ask Mail.app for anything
 applemaild --check-every 1800   ask Mail to check for new mail this often, in seconds (0 never)
 applemaild --check-locked 1800  the same while the screen is locked
 applemaild --keep-mail-running  start Mail without a window when it is not running
-applemaild token [--header]     print the token a request must bring
+applemaild --dangerously-allow-mcp-send
+                                DANGER: let MCP clients with a send token send drafts without a
+                                person; off by default, prints a warning, agents must never set it
+applemaild token [--scope read|actions|send] [--header]
+                                print a token (default read); make it on first ask; restart the
+                                server after making a stronger one
 applemaild index [--limit N]    bring the search store up to date and exit
 ```
+
+Actions and sending are only for the real mailbox, never for `--mail DIR` or `--no-mail`.

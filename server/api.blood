@@ -135,6 +135,21 @@ pub const REFRESH: u32 = 13
 pub const MCP_STREAM: u32 = 14
 /// `server/live.blood` answers this one.
 pub const EVENTS: u32 = 15
+pub const ACTIONS: u32 = 16
+pub const DRAFTS: u32 = 17
+pub const DRAFT_CREATE: u32 = 18
+pub const DRAFT_GET: u32 = 19
+pub const DRAFT_EDIT: u32 = 20
+pub const DRAFT_DELETE: u32 = 21
+pub const DRAFT_SEND: u32 = 22
+pub const JOB: u32 = 23
+
+/// The lowest token level a route needs: 0 read, 1 actions and drafts, 2 send.
+pub fn level_for(route: u32) -> u8 {
+    if route == DRAFT_SEND { return 2 }
+    if route == ACTIONS || route == DRAFTS || route == DRAFT_CREATE || route == DRAFT_GET || route == DRAFT_EDIT || route == DRAFT_DELETE { return 1 }
+    0
+}
 
 /// Answers one request into `o`.
 pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
@@ -163,7 +178,8 @@ pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std
 }
 
 pub fn door_says(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> Option<Refusal> {
-    std.sync.Shared.with_mutex(state, { mut st => refused(req.header("host"), req.header("origin"), req.header("authorization"), st.cfg.port, st.token) })
+    let level = std.sync.Shared.with_mutex(state, { mut st => auth_level(req.header("host"), req.header("origin"), req.header("authorization"), st.cfg.port, st.tokens) })
+    match level { .Ok(_) => .None, .Err(r) => .Some(r) }
 }
 
 layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -183,26 +199,47 @@ layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { 
         b.add(.Post, "/mcp", MCP)?
         b.add(.Post, "/v1/refresh", REFRESH)?
         b.add(.Get, "/mcp", MCP_STREAM)?
+        b.add(.Post, "/v1/actions", ACTIONS)?
+        b.add(.Get, "/v1/drafts", DRAFTS)?
+        b.add(.Post, "/v1/drafts", DRAFT_CREATE)?
+        b.add(.Get, "/v1/drafts/{id}", DRAFT_GET)?
+        b.add(.Patch, "/v1/drafts/{id}", DRAFT_EDIT)?
+        b.add(.Delete, "/v1/drafts/{id}", DRAFT_DELETE)?
+        b.add(.Post, "/v1/drafts/{id}/send", DRAFT_SEND)?
+        b.add(.Get, "/v1/jobs/{id}", JOB)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         // Before anything else: a stranger does not even learn which routes there are.
-        if door_says(state, req) is .Some(no) {
-            let o = std.bytes.Bytes.new()
-            let status = problem(mut o, no.status, no.code, no.message)
-            finish(mut o)
-            return http.Response { status, content_type: "application/json", headers: if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }, body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+        let auth = std.sync.Shared.with_mutex(state, { mut st => auth_level(req.header("host"), req.header("origin"), req.header("authorization"), st.cfg.port, st.tokens) })
+        let level = match auth {
+            .Ok(l) => l,
+            .Err(no) => {
+                let o = std.bytes.Bytes.new()
+                let status = problem(mut o, no.status, no.code, no.message)
+                finish(mut o)
+                return http.Response { status, content_type: "application/json", headers: if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }, body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+            },
         }
         if http.unmatched_response(req) is .Some(found) { return found.into_json_error() }
         let o = std.bytes.Bytes.with_capacity(32768)
         let id = req.param(0) ?? ""
         let part = req.param(1) ?? ""
         let route = req.route_id()
+        if level < level_for(route) {
+            let _ = problem(mut o, 403, "token_scope", "this token is not allowed to change mail; make a stronger one with `applemaild token --scope actions` or `--scope send`")
+            finish(mut o)
+            return http.Response { status: 403, content_type: "application/json", headers: "", body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+        }
         let reply = std.sync.Shared.with_mutex(state, { mut st =>
-            if route == MCP { mcp(mut st, req.body_bytes(), mut o) }
+            if route == MCP { mcp(mut st, req.body_bytes(), level, mut o) }
             else if route == REFRESH { refresh_now(mut st, mut o) }
             // MCP over HTTP: this server has no stream to offer, which the protocol says with 405.
             else if route == MCP_STREAM { let _ = problem(mut o, 405, "post_only", "send JSON-RPC with POST"); Reply { status: 405, kind: "application/json", headers: "Allow: POST\r\n" } }
+            else if route == ACTIONS || route == DRAFTS || route == DRAFT_CREATE || route == DRAFT_GET || route == DRAFT_EDIT || route == DRAFT_DELETE || route == DRAFT_SEND || route == JOB {
+                let status = answer_write(mut st, route, id, req.query(), req.body_bytes(), req.header("idempotency-key") ?? "", mut o)
+                json(status)
+            }
             else { answer(mut st, route, id, part, req.query(), mut o) }
         })
         if reply.kind == "application/json" { finish(mut o) }

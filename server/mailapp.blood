@@ -2,7 +2,8 @@ namespace applemaild
 
 // Everything applemaild ever says to Mail.app is in this file, and `tests/guard.sh` reads it:
 // start Mail without a window, ask it to look for new mail, and ask it to save one attachment
-// (which makes Mail download it). Nothing here can change a message.
+// (which makes Mail download it). None of that can change a message. What can is at the end, in
+// the block marked `@writes`, and nowhere else.
 
 
 /// The script that saves every attachment of one message into a folder. Saving makes Mail
@@ -143,3 +144,146 @@ pub fn fetched_copy(data_dir: str, key: u64, name: str) -> Option<str> needs { s
 pub fn start_indexer(cfg: Config) -> bool needs { std.sys.Process } {
     start([cfg.program.clone(), "index", "--quiet", "--mail", cfg.mail_root.clone(), "--accounts", cfg.accounts_db.clone(), "--data", cfg.data_dir.clone()])
 }
+
+
+// @writes-begin
+// Everything below can change mail. It is only reached by the write worker, and only when the
+// server was started on the real mailbox with a token of the right level.
+
+/// Changes flags or moves one message. Arguments: account id, mailbox path, Mail's row id, how
+/// (`read`, `unread`, `flag`, `unflag` or `move`), and for `move` the destination mailbox path
+/// in the same account. Trash and archive are moves too, so nothing is ever destroyed. Mail is
+/// not started for it: a change is for the Mail that is running.
+pub const CHANGE_MAIL: str = r#"on run argv
+set accountId to item 1 of argv
+set boxPath to item 2 of argv
+set rowId to (item 3 of argv) as integer
+set how to item 4 of argv
+set destPath to item 5 of argv
+if application "Mail" is not running then error "Mail is not running" number 1020
+tell application "Mail"
+set box to mailbox boxPath of account id accountId
+set msg to first message of box whose id is rowId
+if how is "read" then
+set read status of msg to true
+else if how is "unread" then
+set read status of msg to false
+else if how is "flag" then
+set flagged status of msg to true
+else if how is "unflag" then
+set flagged status of msg to false
+else if how is "move" then
+move msg to mailbox destPath of account id accountId
+else
+error "unknown change" number 1010
+end if
+end tell
+return "ok"
+end run"#
+
+/// Sends one message through one of Mail's own accounts. Arguments: sender, to, cc, bcc (each
+/// list separated by commas), subject, body. The sender must be an address of an account that is
+/// switched on in Mail: Mail would otherwise send from its default account without a word.
+pub const SEND_MAIL: str = r#"on run argv
+set senderAddr to item 1 of argv
+set toList to item 2 of argv
+set ccList to item 3 of argv
+set bccList to item 4 of argv
+set subjectText to item 5 of argv
+set bodyText to item 6 of argv
+if application "Mail" is not running then error "Mail is not running" number 1020
+tell application "Mail"
+set known to false
+repeat with acc in accounts
+try
+if (enabled of acc) and ((email addresses of acc) contains senderAddr) then set known to true
+end try
+end repeat
+if not known then error "no account has this address" number 1001
+set msg to make new outgoing message with properties {subject:subjectText, content:bodyText, visible:false}
+set sender of msg to senderAddr
+if (sender of msg) does not contain senderAddr then error "the sender was not taken" number 1002
+tell msg
+repeat with a in my splitAddrs(toList)
+set addr to (contents of a) as text
+if addr is not "" then make new to recipient at end of to recipients with properties {address:addr}
+end repeat
+repeat with a in my splitAddrs(ccList)
+set addr to (contents of a) as text
+if addr is not "" then make new cc recipient at end of cc recipients with properties {address:addr}
+end repeat
+repeat with a in my splitAddrs(bccList)
+set addr to (contents of a) as text
+if addr is not "" then make new bcc recipient at end of bcc recipients with properties {address:addr}
+end repeat
+end tell
+if not (send msg) then error "not sent" number 1003
+end tell
+return "ok"
+end run
+
+on splitAddrs(addrList)
+set oldDelims to AppleScript's text item delimiters
+set AppleScript's text item delimiters to ","
+set parts to text items of addrList
+set AppleScript's text item delimiters to oldDelims
+return parts
+end splitAddrs"#
+
+/// The number AppleScript ends an error with, as in `execution error: ... (-1728)`; 0 when there
+/// is none. The words before it can name a mailbox or an address, so only the number is kept.
+pub fn script_error_number(said: str) -> i64 {
+    let b: [u8] = said
+    let end = b.len()
+    while end > 0 && b[end - 1] <= 32 { end -= 1 }
+    if end < 3 || b[end - 1] != 41 { return 0 }
+    let at = end - 1
+    while at > 0 && b[at - 1] != 40 { at -= 1 }
+    if at == 0 { return 0 }
+    std.num.parse_i64(std.text.from_utf8_lossy(b[at..end - 1])) ?? 0
+}
+
+/// What a job says when Mail did not do it. Never anything from a message.
+pub fn script_error_text(n: i64) -> str {
+    if n == 1001 { return "no account that is switched on in Mail has the address in from" }
+    if n == 1002 { return "Mail did not take the address in from as the sender; nothing was sent" }
+    if n == 1003 { return "Mail did not send the message" }
+    if n == 1020 { return "Mail is not running; open it, or start applemaild with --keep-mail-running" }
+    if no_such_row(n) { return "Mail does not have this message or mailbox (any more)" }
+    if n == -1743 { return "this program is not allowed to control Mail: System Settings, Privacy & Security, Automation" }
+    if n == 0 { return "Mail refused the change" }
+    "Mail refused the change (error ${n})"
+}
+
+/// AppleScript's numbers for "there is no such thing" and "no item at that place": here, a
+/// message or a mailbox that Mail does not have under that row or name. Mail then changed
+/// nothing, which is what makes asking again safe.
+pub fn no_such_row(n: i64) -> bool {
+    n == -1728 || n == -1719
+}
+
+/// Runs one of the scripts above with its arguments, and says how it went: `done`, `failed`
+/// (with why, and AppleScript's number for it) or `unknown`. `unknown` means Mail may or may not
+/// have done it: a script that ran out of time is never run again by itself.
+pub fn run_mail_script(script: str, args: Vec<str>) -> (str, str, i64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args.push("-e")
+    cmd.args.push(script.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 30000000000
+    let late = "Mail did not answer in time; look in Mail before trying again"
+    let output: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => {
+            if output.timed_out { return ("unknown".clone(), late.clone(), 0) }
+            let number = script_error_number(output.stderr)
+            return ("failed".clone(), script_error_text(number), number)
+        },
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return ("unknown".clone(), late.clone(), 0) }
+            return ("failed".clone(), "could not ask Mail".clone(), 0)
+        },
+    }
+    if output.timed_out { return ("unknown".clone(), late.clone(), 0) }
+    ("done".clone(), "".clone(), 0)
+}
+// @writes-end

@@ -1,0 +1,339 @@
+namespace applemaild
+
+fn a_box(row: i64, account: u64, path: str) -> Mailbox {
+    Mailbox { rowid: row, key: 9000 + row.to_u64(), account, url: "", path: path.clone(), name: path.clone(), role: role_of(path), unread: 0 }
+}
+
+/// Two accounts. `G` is Gmail's shape: every message in All Mail, labels beside it.
+/// `F` has plain folders. The numbers are the positions the tests name.
+fn two_accounts() -> Snapshot {
+    let s = no_mail()
+    s.accounts.push(Account { id: "G", kind: "imap", name: "", address: "" })
+    s.accounts.push(Account { id: "F", kind: "ews", name: "", address: "" })
+    s.accounts.push(Account { id: "bare", kind: "imap", name: "", address: "" })
+    s.mailboxes.push(a_box(1, 0, "[Gmail]/All Mail"))
+    s.mailboxes.push(a_box(2, 0, "INBOX"))
+    s.mailboxes.push(a_box(3, 0, "[Gmail]/Trash"))
+    s.mailboxes.push(a_box(4, 0, "Work"))
+    s.mailboxes.push(a_box(5, 1, "Inbox"))
+    s.mailboxes.push(a_box(6, 1, "Archive"))
+    s.mailboxes.push(a_box(7, 1, "Deleted Items"))
+    s.mailboxes.push(a_box(8, 1, "Projects"))
+    s.mailboxes.push(a_box(9, 2, "INBOX"))
+    s.label_from.push(0)
+    s
+}
+
+const ALL: u32 = 0
+const G_INBOX: u32 = 1
+const G_TRASH: u32 = 2
+const WORK: u32 = 3
+const F_INBOX: u32 = 4
+const F_ARCHIVE: u32 = 5
+const F_TRASH: u32 = 6
+const BARE_INBOX: u32 = 8
+
+/// Adds a message to mailbox `home`, filed under `labels` too. Gives its position.
+fn add_message(mut s: Snapshot, home: u32, labels: Vec<u32>) -> u64 {
+    let i = s.rowid.len()
+    s.rowid.push(100 + i.to_i64())
+    s.key.push(500 + i)
+    s.by_key.insert(500 + i, i.to_u32())
+    s.mailbox.push(home)
+    for l in labels { s.label_box.push(l) }
+    s.label_from.push(s.label_box.len().to_u32())
+    i
+}
+
+/// A plan in one line: `from how dest`, or `status code` when it is refused.
+fn plan_text(s: Snapshot, i: u64, action: str, mailbox: str) -> str {
+    match plan_action(s, i, action, mailbox) {
+        .Ok(p) => {
+            let dest = if p.dest == NONE { "-" } else { s.mailboxes[p.dest.to_u64()].path.clone() }
+            "${s.mailboxes[p.from.to_u64()].path} ${p.how} ${dest}"
+        },
+        .Err(r) => "${r.status} ${r.code}",
+    }
+}
+
+test "writes: marking a message asks for the mailbox it lives in" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let f = add_message(mut s, F_INBOX, [])
+    assert plan_text(s, g, "read", "") == "[Gmail]/All Mail read -"
+    assert plan_text(s, g, "unflag", "") == "[Gmail]/All Mail unflag -"
+    assert plan_text(s, f, "flag", "") == "Inbox flag -"
+    assert plan_text(s, f, "unread", "") == "Inbox unread -"
+}
+
+test "writes: trash is a move to Trash, and never anything else" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let f = add_message(mut s, F_INBOX, [])
+    let gone = add_message(mut s, G_TRASH, [])
+    let bare = add_message(mut s, BARE_INBOX, [])
+    assert plan_text(s, g, "trash", "") == "[Gmail]/All Mail move [Gmail]/Trash"
+    assert plan_text(s, f, "trash", "") == "Inbox move Deleted Items"
+    assert plan_text(s, gone, "trash", "") == "409 already_there"
+    assert plan_text(s, bare, "trash", "") == "404 no_destination"
+    // Every plan there is asks Mail for one of these five things. None of them destroys.
+    for action in ["read", "unread", "flag", "unflag", "move", "archive", "trash"] {
+        if plan_action(s, g, action, "4") is .Ok(p) {
+            assert p.how == "read" || p.how == "unread" || p.how == "flag" || p.how == "unflag" || p.how == "move"
+        }
+    }
+}
+
+test "writes: archive goes to the archive folder, and is refused where Mail cannot do it" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [WORK, G_INBOX])
+    let g_done = add_message(mut s, ALL, [WORK])
+    let f = add_message(mut s, F_INBOX, [])
+    let f_done = add_message(mut s, F_ARCHIVE, [])
+    let bare = add_message(mut s, BARE_INBOX, [])
+    // Gmail: Mail shows the message gone from the inbox and Gmail puts it back. Refused, not faked.
+    assert plan_text(s, g, "archive", "") == "409 not_possible"
+    assert plan_text(s, g_done, "archive", "") == "409 not_possible"
+    assert plan_text(s, f, "archive", "") == "Inbox move Archive"
+    assert plan_text(s, f_done, "archive", "") == "409 already_there"
+    assert plan_text(s, bare, "archive", "") == "404 no_destination"
+}
+
+test "writes: move stays in one account and says what is wrong" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let g_filed = add_message(mut s, ALL, [WORK])
+    let g_plain = add_message(mut s, ALL, [])
+    let g_gone = add_message(mut s, G_TRASH, [])
+    let f = add_message(mut s, F_INBOX, [])
+    let f_gone = add_message(mut s, F_TRASH, [])
+    // A mailbox is named by its id or by Mail's row number.
+    assert plan_text(s, g, "move", key_text(9004)) == "[Gmail]/All Mail move Work"
+    assert plan_text(s, g, "move", "4") == "[Gmail]/All Mail move Work"
+    // Gmail: the message is always taken from where it lives, All Mail, whatever its labels.
+    assert plan_text(s, g_filed, "move", "2") == "[Gmail]/All Mail move INBOX"
+    assert plan_text(s, g_plain, "move", "2") == "[Gmail]/All Mail move INBOX"
+    // Out of Gmail's Trash only to All Mail: straight into a mailbox does not last.
+    assert plan_text(s, g_gone, "move", "2") == "409 not_possible"
+    assert plan_text(s, g_gone, "move", "4") == "409 not_possible"
+    assert plan_text(s, g_gone, "move", "1") == "[Gmail]/Trash move [Gmail]/All Mail"
+    // Folders: a move is a move, out of Trash too.
+    assert plan_text(s, f, "move", "8") == "Inbox move Projects"
+    assert plan_text(s, f_gone, "move", "5") == "Deleted Items move Inbox"
+    assert plan_text(s, g, "move", "2") == "409 already_there"
+    assert plan_text(s, g, "move", "1") == "409 already_there"
+    assert plan_text(s, g_filed, "move", "4") == "409 already_there"
+    assert plan_text(s, f, "move", "5") == "409 already_there"
+    assert plan_text(s, g, "move", "8") == "400 cross_account"
+    assert plan_text(s, f, "move", "4") == "400 cross_account"
+    assert plan_text(s, g, "move", "") == "400 bad_request"
+    assert plan_text(s, g, "move", "77") == "404 not_found"
+    assert plan_text(s, g, "move", "nonsense") == "404 not_found"
+}
+
+test "writes: an action nobody knows is refused, delete among them" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    for action in ["delete", "destroy", "erase", "expunge", "send", "", "READ", "move "] {
+        assert plan_text(s, g, action, "4") == "400 bad_request"
+    }
+}
+
+fn args_text(s: Snapshot, w: Work) -> str {
+    match action_args(s, w) {
+        .Ok(a) => {
+            let out = std.bytes.Bytes.new()
+            for k in 0..a.len() {
+                if k > 0 { out.push_byte(124) }
+                out.push_str(a[k])
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+        .Err(why) => "no: ${why}",
+    }
+}
+
+test "writes: the row is looked up when the action runs, by the id that lasts" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let w = Work { job: 1, kind: "action", args: [], draft: 0, message: s.key[g], action: "trash", mailbox: "" }
+    assert args_text(s, w) == "G|[Gmail]/All Mail|100|move|[Gmail]/Trash"
+    // Mail moved it and gave it a new row: the same work now names the new row, and a second
+    // trash has nothing left to do.
+    let later = two_accounts()
+    let _ = add_message(mut later, F_INBOX, [])
+    let moved = add_message(mut later, ALL, [G_INBOX])
+    later.key[moved] = s.key[g]
+    later.by_key.insert(s.key[g], moved.to_u32())
+    assert args_text(later, w) == "G|[Gmail]/All Mail|101|move|[Gmail]/Trash"
+    let read = Work { job: 2, kind: "action", args: [], draft: 0, message: s.key[g], action: "read", mailbox: "" }
+    assert args_text(later, read) == "G|[Gmail]/All Mail|101|read|"
+    let trashed = two_accounts()
+    let there = add_message(mut trashed, G_TRASH, [])
+    trashed.key[there] = s.key[g]
+    trashed.by_key.insert(s.key[g], there.to_u32())
+    assert args_text(trashed, w) == "no: this message is already in Trash"
+    assert args_text(two_accounts(), w) == "no: this message is not there any more"
+}
+
+test "writes: jobs run in the order they were asked" {
+    let ws = no_writes()
+    let a = enqueue_action(mut ws, 11, "archive", "")
+    let b = enqueue_send(mut ws, ["me@example.com", "you@example.com", "", "", "s", "b"], 7)
+    let c = enqueue_action(mut ws, 11, "read", "")
+    assert a == 1 && b == 2 && c == 3
+    assert ws.jobs[0].status == "queued" && ws.jobs[2].status == "queued"
+    let first = take_next(mut ws) ?? Work { job: 0, kind: "", args: [], draft: 0, message: 0, action: "", mailbox: "" }
+    assert first.job == a && first.action == "archive" && first.message == 11
+    assert ws.jobs[0].status == "running" && ws.jobs[1].status == "queued"
+    set_job(mut ws, a, "done", "")
+    let second = take_next(mut ws) ?? Work { job: 0, kind: "", args: [], draft: 0, message: 0, action: "", mailbox: "" }
+    assert second.job == b && second.kind == "send" && second.draft == 7 && second.args.len() == 6
+    set_job(mut ws, b, "unknown", "late")
+    assert ws.jobs[1].status == "unknown" && ws.jobs[1].error == "late"
+    let third = take_next(mut ws) ?? Work { job: 0, kind: "", args: [], draft: 0, message: 0, action: "", mailbox: "" }
+    assert third.job == c
+    assert take_next(mut ws) is .None
+}
+
+test "writes: a stopped worker takes nothing" {
+    let ws = no_writes()
+    let _ = enqueue_action(mut ws, 1, "read", "")
+    ws.stop = true
+    assert take_next(mut ws) is .None
+    assert ws.jobs[0].status == "queued"
+}
+
+test "writes: old finished jobs are forgotten, waiting ones never" {
+    let ws = no_writes()
+    let kept = enqueue_action(mut ws, 1, "read", "")
+    for _ in 0..JOBS_KEPT * 2 {
+        let id = enqueue_action(mut ws, 1, "read", "")
+        // Finish every job but the very first, and take it off the queue.
+        set_job(mut ws, id, "done", "")
+        let _ = ws.queue.pop()?
+    }
+    // The oldest job still waits, so nothing before it could be dropped: the list only grows
+    // until that one is done.
+    assert ws.jobs[0].id == kept && ws.jobs[0].status == "queued"
+    set_job(mut ws, kept, "done", "")
+    let last = enqueue_action(mut ws, 1, "read", "")
+    assert ws.jobs.len() <= JOBS_KEPT
+    assert ws.jobs[ws.jobs.len() - 1].id == last
+    assert ws.jobs[0].id != kept
+}
+
+test "writes: an address is one address" {
+    for good in ["a@b.c", "first.last+tag@sub.example.com", "x_y-z@example.co.uk", "A@B"] {
+        assert one_address(good)
+    }
+    for bad in ["", "a", "@", "a@", "@b", "a@@b", "a@b@c", "a b@c.d", "Name <a@b.c>", "<a@b.c>", "a@b.c,d@e.f", "a@b.c;d@e.f", "\"a\"@b.c", "a@b.c\n", "a\\@b.c", "é@b.c", "a@b.c (me)"] {
+        assert !one_address(bad)
+    }
+}
+
+test "writes: a list of addresses is tidied, or refused whole" {
+    assert (address_list("") ?? "x") == ""
+    assert (address_list("  ") ?? "x") == ""
+    assert (address_list("a@b.c") ?? "x") == "a@b.c"
+    assert (address_list(" a@b.c ,  d@e.f,") ?? "x") == "a@b.c,d@e.f"
+    assert (address_list(",,a@b.c,,") ?? "x") == "a@b.c"
+    assert address_list("a@b.c, Name <d@e.f>") is .None
+    assert address_list("a@b.c d@e.f") is .None
+    assert address_list("nobody") is .None
+}
+
+fn blank_draft() -> Draft {
+    Draft { id: 0, sender: "", to_addr: "", cc: "", bcc: "", subject: "", body: "", revision: 1, state: "draft", error: "", send_key: "", created: 0, updated: 0 }
+}
+
+fn fields(body: str, base: Draft) -> Draft {
+    match draft_fields(body, base) {
+        .Ok(d) => d,
+        .Err(_) => blank_draft(),
+    }
+}
+
+fn fields_error(body: str, base: Draft) -> str {
+    match draft_fields(body, base) {
+        .Ok(_) => "",
+        .Err(why) => why,
+    }
+}
+
+test "writes: a draft takes the fields it is given and keeps the rest" {
+    let d = fields("{\"from\":\" me@example.com \",\"to\":\"a@example.com , b@example.com\",\"subject\":\"Hi\",\"body\":\"one\\ntwo\"}", blank_draft())
+    assert d.sender == "me@example.com"
+    assert d.to_addr == "a@example.com,b@example.com"
+    assert d.subject == "Hi"
+    assert d.body == "one\ntwo"
+    let next = fields("{\"subject\":\"Other\",\"unknown\":1}", d)
+    assert next.subject == "Other"
+    assert next.to_addr == "a@example.com,b@example.com" && next.sender == "me@example.com" && next.body == "one\ntwo"
+    let cleared = fields("{\"cc\":\"\",\"to\":\"\"}", next)
+    assert cleared.to_addr == "" && cleared.subject == "Other"
+}
+
+test "writes: a draft that Mail could misread is refused" {
+    assert fields_error("[]", blank_draft()) != ""
+    assert fields_error("", blank_draft()) != ""
+    assert fields_error("{\"subject\":\"a\\nBcc: x@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"to\":\"a@example.com\\r\\nb@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"to\":\"Someone <a@example.com>\"}", blank_draft()) != ""
+    assert fields_error("{\"cc\":\"not an address\"}", blank_draft()) != ""
+    assert fields_error("{\"bcc\":\"a@example.com b@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"from\":\"a@example.com,b@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"from\":\"Me <a@example.com>\"}", blank_draft()) != ""
+    assert fields_error("{\"to\":\"a@example.com\",\"body\":\"anything\\n\\tgoes \\\"here\\\"\"}", blank_draft()) == ""
+}
+
+test "writes: only the number is kept of what AppleScript says" {
+    assert script_error_number("0:0: execution error: Mail got an error: Can’t get message 1 of mailbox \"INBOX\" of account id \"x\" whose id = 5. Invalid index. (-1719)\n") == -1719
+    assert script_error_number("42:60: execution error: Mail got an error: Can’t get mailbox \"Nowhere\" of account id \"x\". (-1728)") == -1728
+    assert script_error_number("execution error: no account has this address (1001)\n\n") == 1001
+    assert script_error_number("") == 0
+    assert script_error_number("\n") == 0
+    assert script_error_number("something went wrong") == 0
+    assert script_error_number("(words)") == 0
+    assert script_error_number("()") == 0
+    assert script_error_number(")") == 0
+    assert script_error_number("5)") == 0
+    assert script_error_number("( -1 )") == 0
+    for n in [0i64, 1001, 1002, 1003, 1010, 1020, -1728, -1719, -1743, -600, 77] {
+        let text = script_error_text(n)
+        assert text.len() > 0 && !text.contains("@") && !text.contains("\"")
+    }
+    assert no_such_row(-1728) && no_such_row(-1719) && !no_such_row(0) && !no_such_row(-1712) && !no_such_row(1003)
+}
+
+test "writes: which routes need which token" {
+    for route in [HEALTH, ACCOUNTS, MAILBOXES, MESSAGES, MESSAGE, CONVERSATIONS, CONVERSATION, SEARCH, CHANGES, MESSAGE_CONVERSATION, MESSAGE_RAW, MESSAGE_FILE, EVENTS, REFRESH, MCP, MCP_STREAM, JOB] {
+        assert level_for(route) == 0
+    }
+    for route in [ACTIONS, DRAFTS, DRAFT_CREATE, DRAFT_GET, DRAFT_EDIT, DRAFT_DELETE] {
+        assert level_for(route) == 1
+    }
+    assert level_for(DRAFT_SEND) == 2
+}
+
+test "writes: a message out of Gmail's Trash rests before it is moved again" {
+    let ws = no_writes()
+    let second: u64 = 1000000000
+    assert rest_left(ws, 7, 50 * second) == 0
+    note_restored(mut ws, 7, 100 * second)
+    assert rest_left(ws, 7, 100 * second) == 181
+    assert rest_left(ws, 7, 106 * second) == 175
+    assert rest_left(ws, 7, 279 * second) == 2
+    assert rest_left(ws, 7, 280 * second) == 0
+    assert rest_left(ws, 7, 5000 * second) == 0
+    // Another message is not held up, and a clock that reads earlier holds nobody.
+    assert rest_left(ws, 8, 106 * second) == 0
+    assert rest_left(ws, 7, 99 * second) == 0
+    // Restored again: the rest starts again. Those that have rested are forgotten.
+    note_restored(mut ws, 8, 200 * second)
+    note_restored(mut ws, 7, 250 * second)
+    assert ws.restored.len() == 2
+    assert rest_left(ws, 7, 300 * second) == 131
+    note_restored(mut ws, 9, 1000 * second)
+    assert ws.restored.len() == 1
+}

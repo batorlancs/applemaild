@@ -32,3 +32,40 @@ test "door: an empty token lets nobody in" {
     assert !same_secret("", "")
     assert refused(.Some("127.0.0.1:8025"), .None, .Some("Bearer "), 8025, "") is .Some(_)
 }
+
+fn level(auth: str, tokens: ApiTokens) -> i64 {
+    match auth_level(.Some("127.0.0.1:8025"), .None, .Some(auth.clone()), 8025, tokens) {
+        .Ok(l) => l.to_i64(),
+        .Err(r) => 0 - r.status.to_i64(),
+    }
+}
+
+fn three() -> ApiTokens {
+    ApiTokens { read: "read-0123456789abcdef", actions: "acts-0123456789abcdef", send: "send-0123456789abcdef" }
+}
+
+test "door: each token brings its own level, and nothing more" {
+    assert level("Bearer read-0123456789abcdef", three()) == 0
+    assert level("Bearer acts-0123456789abcdef", three()) == 1
+    assert level("Bearer send-0123456789abcdef", three()) == 2
+    assert level("Bearer sent-0123456789abcdef", three()) == -401
+    assert level("Bearer read-0123456789abcdefacts-0123456789abcdef", three()) == -401
+}
+
+test "door: a level nobody made a token for cannot be reached" {
+    let only_read = ApiTokens { read: "read-0123456789abcdef", actions: "", send: "" }
+    assert level("Bearer read-0123456789abcdef", only_read) == 0
+    assert level("Bearer ", only_read) == -401
+    assert level("Bearer", only_read) == -401
+    assert level("", only_read) == -401
+    let no_send = ApiTokens { read: "read-0123456789abcdef", actions: "acts-0123456789abcdef", send: "" }
+    assert level("Bearer acts-0123456789abcdef", no_send) == 1
+    assert level("Bearer send-0123456789abcdef", no_send) == -401
+}
+
+test "door: a stronger token does not get past the other checks" {
+    let good = "Bearer send-0123456789abcdef"
+    assert auth_level(.Some("evil.example:8025"), .None, .Some(good.clone()), 8025, three()) is .Err(_)
+    assert auth_level(.Some("127.0.0.1:8025"), .Some("https://example.com"), .Some(good.clone()), 8025, three()) is .Err(_)
+    assert auth_level(.Some("127.0.0.1:8025"), .None, .Some(good), 8025, three()) is .Ok(_)
+}

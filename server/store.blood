@@ -32,6 +32,11 @@ const SCHEMA: [str; 4] = [
     "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema', 3)",
 ]
 
+/// Drafts stay here until sent. Their table is apart from the index's on purpose: it is made
+/// when the first draft is asked about, and `EMPTY` never drops it, so a new index version or a
+/// rebuild cannot lose a draft.
+const DRAFTS_TABLE: str = "CREATE TABLE IF NOT EXISTS drafts (id INTEGER PRIMARY KEY, sender TEXT NOT NULL DEFAULT '', to_addr TEXT NOT NULL DEFAULT '', cc TEXT NOT NULL DEFAULT '', bcc TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL DEFAULT 'draft', error TEXT NOT NULL DEFAULT '', send_key TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0)"
+
 fn run_all(db: sqlite3.Db, statements: [str]) needs { sqlite3.Lib } fails { sqlite3.Error } {
     for sql in statements {
         // A pragma answers with a row; `run` takes that as done.
@@ -345,4 +350,155 @@ pub fn index_once(cfg: Config, limit: u64, quiet: bool) -> IndexReport needs { s
     set_working.finalize()
     report.ns = std.perf.now_ns() - t0
     report
+}
+
+/// Opens the store for drafts. Unlike `open_store` it never empties the index, whatever version
+/// wrote it: a draft request must not cost the search index.
+fn open_drafts(data_dir: str) -> sqlite3.Db needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let _ = try { make_own_dir(data_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let db = sqlite3.Db.open_write(store_path(data_dir))?
+    run_all(db, START)?
+    // A store that is new gets the index's tables too, so the server reads it as an index with
+    // nothing in it yet and not as a broken one.
+    if (db.int("SELECT v FROM meta WHERE k = 'schema'") ?? 0) == 0 { run_all(db, SCHEMA)? }
+    run_all(db, [DRAFTS_TABLE])?
+    db
+}
+
+/// A draft in applemaild's own store. It is not in Mail until it is sent.
+pub struct Draft {
+    id: i64
+    sender: str
+    to_addr: str
+    cc: str
+    bcc: str
+    subject: str
+    body: str
+    revision: i64
+    state: str
+    error: str
+    send_key: str
+    created: i64
+    updated: i64
+}
+
+fn draft_row(q: sqlite3.Stmt) -> Draft needs { sqlite3.Lib } {
+    Draft {
+        id: q.int(0), sender: q.text(1), to_addr: q.text(2), cc: q.text(3), bcc: q.text(4),
+        subject: q.text(5), body: q.text(6), revision: q.int(7), state: q.text(8),
+        error: q.text(9), send_key: q.text(10), created: q.int(11), updated: q.int(12),
+    }
+}
+
+const DRAFT_COLS: str = "id, sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated"
+
+pub fn draft_list(data_dir: str) -> Vec<Draft> needs { sqlite3.Lib, std.sys.Fs } {
+    let out: Vec<Draft> = []
+    let db = try { open_drafts(data_dir)? } catch { _ => return out }
+    defer db.close()
+    let q = try { db.prepare("SELECT ${DRAFT_COLS} FROM drafts ORDER BY id DESC")? } catch { _ => return out }
+    defer q.finalize()
+    let reading = true
+    while reading {
+        let more = try { q.next()? } catch { _ => break }
+        if !more { break }
+        out.push(draft_row(q))
+    }
+    out
+}
+
+pub fn draft_get(data_dir: str, id: i64) -> Option<Draft> needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return .None }
+    defer db.close()
+    let q = try { db.prepare("SELECT ${DRAFT_COLS} FROM drafts WHERE id = ?1")? } catch { _ => return .None }
+    defer q.finalize()
+    q.bind_int(1, id)
+    let more = try { q.next()? } catch { _ => return .None }
+    if !more { return .None }
+    Option.Some(draft_row(q))
+}
+
+pub fn draft_insert(data_dir: str, d: Draft, key: str) -> Option<i64> needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return .None }
+    defer db.close()
+    let q = try { db.prepare("INSERT INTO drafts (sender, to_addr, cc, bcc, subject, body, revision, state, error, send_key, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'draft', '', ?7, ?8, ?8)")? } catch { _ => return .None }
+    defer q.finalize()
+    q.bind_text(1, d.sender)
+    q.bind_text(2, d.to_addr)
+    q.bind_text(3, d.cc)
+    q.bind_text(4, d.bcc)
+    q.bind_text(5, d.subject)
+    q.bind_text(6, d.body)
+    q.bind_text(7, key)
+    q.bind_int(8, d.updated)
+    let _ = try { q.run()?; true } catch { _ => return .None }
+    Option.Some(db.last_rowid())
+}
+
+/// Changes a draft only when it is still at `rev` and not sent. One that failed is a draft again:
+/// what was wrong with it may be what was changed.
+pub fn draft_save(data_dir: str, id: i64, rev: i64, d: Draft, key: str) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return false }
+    defer db.close()
+    let q = try { db.prepare("UPDATE drafts SET sender = ?1, to_addr = ?2, cc = ?3, bcc = ?4, subject = ?5, body = ?6, revision = revision + 1, updated = ?7, state = 'draft', error = '', send_key = CASE WHEN ?8 != '' THEN ?8 ELSE send_key END WHERE id = ?9 AND revision = ?10 AND state IN ('draft', 'failed')")? } catch { _ => return false }
+    defer q.finalize()
+    q.bind_text(1, d.sender)
+    q.bind_text(2, d.to_addr)
+    q.bind_text(3, d.cc)
+    q.bind_text(4, d.bcc)
+    q.bind_text(5, d.subject)
+    q.bind_text(6, d.body)
+    q.bind_int(7, d.updated)
+    q.bind_text(8, key)
+    q.bind_int(9, id)
+    q.bind_int(10, rev)
+    let _ = try { q.run()?; true } catch { _ => return false }
+    db.changes() == 1
+}
+
+pub fn draft_delete(data_dir: str, id: i64) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return false }
+    defer db.close()
+    let q = try { db.prepare("DELETE FROM drafts WHERE id = ?1 AND state IN ('draft', 'failed')")? } catch { _ => return false }
+    defer q.finalize()
+    q.bind_int(1, id)
+    let _ = try { q.run()?; true } catch { _ => return false }
+    db.changes() == 1
+}
+
+/// Moves a draft to sending when its revision and state allow it.
+pub fn draft_begin_send(data_dir: str, id: i64, rev: i64, key: str) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return false }
+    defer db.close()
+    let q = try { db.prepare("UPDATE drafts SET state = 'sending', error = '', send_key = ?1 WHERE id = ?2 AND revision = ?3 AND state IN ('draft', 'failed')")? } catch { _ => return false }
+    defer q.finalize()
+    q.bind_text(1, key)
+    q.bind_int(2, id)
+    q.bind_int(3, rev)
+    let _ = try { q.run()?; true } catch { _ => return false }
+    db.changes() == 1
+}
+
+/// A send that was in flight when the last server stopped may or may not have happened. Say so,
+/// and leave it to a person to check Sent before trying again.
+pub fn draft_recover(data_dir: str) -> u64 needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return 0 }
+    defer db.close()
+    let q = try { db.prepare("UPDATE drafts SET state = 'unknown', error = 'the server stopped while sending; check Sent before sending again' WHERE state = 'sending'")? } catch { _ => return 0 }
+    defer q.finalize()
+    let _ = try { q.run()?; true } catch { _ => return 0 }
+    db.changes()
+}
+
+pub fn draft_finish_send(data_dir: str, id: i64, state: str, error: str, now_s: i64) -> bool needs { sqlite3.Lib, std.sys.Fs } {
+    let db = try { open_drafts(data_dir)? } catch { _ => return false }
+    defer db.close()
+    let q = try { db.prepare("UPDATE drafts SET state = ?1, error = ?2, updated = ?3 WHERE id = ?4")? } catch { _ => return false }
+    defer q.finalize()
+    q.bind_text(1, state)
+    q.bind_text(2, error)
+    q.bind_int(3, now_s)
+    q.bind_int(4, id)
+    let _ = try { q.run()?; true } catch { _ => return false }
+    db.changes() == 1
 }
