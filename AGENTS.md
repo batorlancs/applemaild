@@ -65,17 +65,19 @@ pass. A performance change also needs a `just bench` run that shows it.
 
 1. Start from fresh `main`, on a branch: `git fetch && git switch -c fix/short-name origin/main`.
    Several agents at once: one worktree each, `git worktree add .claude/worktrees/<name> -b <branch> origin/main`.
-2. One change per pull request. Run `just all`, or `just check-all` where there is no mail.
+2. One change per pull request. Run `just all`, or `just check-all` where there is no mail:
+   CI does not run the tests, so a pull request is only as tested as this run. Say in it which
+   of the two you ran.
 3. `git push -u origin HEAD`, then `gh pr create`, filling in `.github/pull_request_template.md`.
    The title becomes the commit on `main`, so write it like one: `fix: what is different now`.
 4. `gh pr checks --watch`. Red: `gh run view --log-failed`, fix the cause, push again. Never
    skip or loosen a test, the guard or the workflow to get to green.
 5. Behind `main`: `gh pr update-branch`. Then stop and give the user the link. Do not merge.
 
-CI (`.github/workflows/ci.yml`) runs what `just check-all` runs, a search for secrets in every
-commit, and the self-tests of the fixtures and the benchmark harness. It has no mail, so
-`e2e-real` is only ever run here, by you. A pull request is public: the rule about mail content
-holds for its text and its logs too.
+CI (`.github/workflows/ci.yml`) runs only what needs no Blood and no Mac: the guard, a search
+for secrets in every commit, and the self-tests of the fixtures and the benchmark harness. The
+type check, the unit tests and the end-to-end tests are run here, by you, before the push. A
+pull request is public: the rule about mail content holds for its text and its logs too.
 
 ## Read before changing
 

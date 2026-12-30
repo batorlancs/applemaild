@@ -72,7 +72,7 @@ just all            # the same, and the rules on your real mailbox
 ./run               # build, install to ~/.local/bin, restart the LaunchAgent if there is one
 ```
 
-`main` changes only through pull requests that pass CI: how that goes is in
+`main` changes only through pull requests, tested on a Mac before they are opened: how that goes is in
 [AGENTS.md](AGENTS.md#shipping-a-change).
 
 Start with [AGENTS.md](AGENTS.md), for people too. Then:

@@ -12,8 +12,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Only what needs no Blood and no Mac runs here, in about a minute. The type check, the unit
+# tests and the end-to-end tests are run on the Mac before a push (`just all`): hosted macOS
+# runners were not to be had for a quarter of an hour at a time, and the tests on the real
+# mailbox can only ever run there.
 jobs:
-  # Quick, needs no Blood: can this change mail, does it leak a secret, is the test data sound.
+  # Can this change mail, does it leak a secret, are the test data and the harness sound.
   guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -38,36 +42,14 @@ jobs:
         run: python3 bench/find/check.py
       - name: Invented mail builder
         run: python3 tests/fixtures/selftest.py
-
-  unit:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: brew install just
-      - run: .github/install-blood.sh
-      - run: just check
-      - run: just test
-      - run: python3 bench/selftest.py
-
-  e2e:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: brew install just
-      - run: .github/install-blood.sh
-      - run: just e2e
+      - name: Benchmark harness
+        run: python3 bench/selftest.py
 
   # The one check that main requires, so jobs can be added or renamed above without touching the
   # repository's settings.
   ci:
     if: always()
-    needs: [guard, unit, e2e]
+    needs: [guard]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
