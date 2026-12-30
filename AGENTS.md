@@ -75,9 +75,10 @@ pass. A performance change also needs a `just bench` run that shows it.
 5. Behind `main`: `gh pr update-branch`. Then stop and give the user the link. Do not merge.
 
 CI (`.github/workflows/ci.yml`) runs only what needs no Blood and no Mac: the guard, a search
-for secrets in every commit, and the self-tests of the fixtures and the benchmark harness. The
-type check, the unit tests and the end-to-end tests are run here, by you, before the push. A
-pull request is public: the rule about mail content holds for its text and its logs too.
+for secrets in every commit, and the self-test of the fixtures. The type check, the unit tests,
+the end-to-end tests and the self-test of the benchmark harness (`python3 bench/selftest.py`,
+which asks macOS about the machine) are run here, by you, before the push. A pull request is
+public: the rule about mail content holds for its text and its logs too.
 
 ## Read before changing
 

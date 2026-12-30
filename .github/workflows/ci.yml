@@ -17,7 +17,7 @@ concurrency:
 # runners were not to be had for a quarter of an hour at a time, and the tests on the real
 # mailbox can only ever run there.
 jobs:
-  # Can this change mail, does it leak a secret, are the test data and the harness sound.
+  # Can this change mail, does it leak a secret, is the test data sound.
   guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -42,8 +42,6 @@ jobs:
         run: python3 bench/find/check.py
       - name: Invented mail builder
         run: python3 tests/fixtures/selftest.py
-      - name: Benchmark harness
-        run: python3 bench/selftest.py
 
   # The one check that main requires, so jobs can be added or renamed above without touching the
   # repository's settings.
