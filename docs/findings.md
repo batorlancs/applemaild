@@ -246,6 +246,14 @@ and reading the result back over the API:
   four, nothing left in Drafts, both mails arrived (30 December 2026). Each still cost its
   thread. The window seen before was with a Mail whose own window had been opened, also
   when that Mail was hidden afterwards.
+- **A Mail that was opened and hidden again shows itself at the next scripted send.** After
+  `NSRunningApplication.unhide()` and `hide()` on the Mail above, a new mail sent by script
+  made Mail not hidden again with all its windows on the display (the largest fully visible
+  for 130 ms, measured as the part of each window inside the display every 10 ms, until the
+  window manager had moved them away). With Mail left opened, the window of each of three
+  sends was visible for 40 to 100 ms before the window manager, which has a rule sending
+  every window of Mail to another workspace, had moved it. So the state without any window
+  comes only from starting Mail hidden, and is lost when Mail's window is shown once.
 - **The Shortcuts action "Send Email" is the same scripting.** Read in ActionKit (macOS
   27.2.1, disassembled from the shared cache): `WFSendEmailAppKitHelper` makes a
   `MailOutgoingMessage` through ScriptingBridge, sets recipients, sender and content, and

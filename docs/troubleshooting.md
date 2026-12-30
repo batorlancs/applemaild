@@ -68,8 +68,16 @@ Shortcuts action "Send Email" is the same scripting and shows the same window.
 A Mail that applemaild started hidden (`--keep-mail-running`, `open -g -j`) and that nobody
 has opened since puts no window on the screen: ten messages made, eight of them sent, none seen. So the client's user
 should not need Mail's own window. Once it has been opened, a window is on screen for about
-half a second at each send until Mail is quit and started hidden again. Not measured: whether
-a desktop (Space) of its own hides it for an opened Mail.
+half a second at each send until Mail is quit and started hidden again. Hiding an opened Mail
+does not bring that back: the next scripted send shows all of Mail's windows again.
+
+On the owner's Mac the window manager (Spaceman) sends every window of Mail to workspace 9
+(the rule for `com.apple.mail` in its `config.toml`, kept in the dotfiles), and the menu bar
+(macbar, `Config.workspaceHiddenApps`) leaves Mail's windows out, so a workspace that holds
+only Mail is not listed. That shortens the flash of an opened Mail, it does not remove it:
+Spaceman moves a window after it has appeared, and the window of a send was visible on the
+workspace in front for 40 to 130 ms (five sends, 31 December 2026). Only a Mail that was
+started hidden shows nothing at all (0 ms, sixteen sends).
 
 ## The database lock
 

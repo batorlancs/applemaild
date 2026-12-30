@@ -13,9 +13,9 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
 - HTML bodies for drafts: today the text is plain.
 - A way to send that shows no window and does not wear Mail out: none exists in Mail's
   scripting, and the Shortcuts action "Send Email" is that same scripting
-  (`docs/findings.md`). A Mail started hidden shows no window (4 of 4); to find out is how
-  long that lasts once the user opens Mail, and whether a desktop (Space) of its own does
-  the same for an opened Mail. The lost thread is gone on a Mac where the system feature
+  (`docs/findings.md`). A Mail started hidden shows no window; once its window was shown it
+  does, also when hidden again, until it is quit and started hidden. Open: whether applemaild
+  should say so in `/v1/health` (`just doctor` does). The lost thread is gone on a Mac where the system feature
   flag `Mail/Linwood` is off (6 of 6 sends, after a restart of the Mac); that is a change
   to the system the owner makes, not applemaild, and a system update may undo it. Untried: Mail's Siri action `SendMail` from a shortcut, which makes no
   window but may be refused, and chooses a reply's recipients by itself.
