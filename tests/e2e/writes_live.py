@@ -352,7 +352,7 @@ try:
             events.close()
             held, _, left = until(drafts_in_mail, lambda n: n == drafts_before, wait=60)
             # Sent without a window, Mail saved about every second mail to Drafts afterwards
-            # (docs/findings.md); this is what tells if it does so again.
+            # (docs/findings/sending.md); this is what tells if it does so again.
             c.ok("nothing is left in Mail's Drafts", held, f"{left} now, {drafts_before} before")
             went = {m["id"] for m in all_mail() if m["id"] not in known and there(m)}
             c.eq("only those mails went out", len(went), 3 if first_mail else 0)

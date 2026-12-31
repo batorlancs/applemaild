@@ -27,7 +27,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Read-only guard
-        run: sh tests/guard.sh
+        run: python3 tests/guard.py
+      - name: The guard still catches what it must
+        run: python3 tests/guard_selftest.py
+      - name: The notes name what is there
+        run: python3 tests/map_check.py
       - name: No secrets, in any commit
         env:
           VERSION: 8.30.1

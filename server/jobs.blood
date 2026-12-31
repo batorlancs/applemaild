@@ -1,0 +1,180 @@
+namespace applemaild
+
+// The queue of changes that wait for Mail, and what a client is told about them. A request only
+// queues a job and answers at once; the worker (`server/worker.blood`) takes the jobs in the order
+// they came, one at a time.
+
+/// One job a client can ask about: a `send` of a draft, or an `action` on a message.
+pub struct WriteJob {
+    id: u64
+    kind: str
+    status: str
+    error: str
+    draft: i64
+    message: str
+    action: str
+}
+
+/// Something the listeners of `/v1/events` who may see drafts are told: `event` is `job` or
+/// `draft`, `data` its JSON. The server's tick sends it on (`server/live.blood`).
+pub struct News {
+    event: str
+    data: str
+}
+
+/// Work for the worker thread. A send carries its draft, which cannot change while it waits. An
+/// action carries what was asked, by the message's lasting id: Mail gives a message a new row
+/// number when it moves, so the row is looked up when the work's turn comes, not when it was asked.
+pub struct Work {
+    job: u64
+    kind: str
+    draft: i64
+    message: u64
+    action: str
+    mailbox: str
+}
+
+/// A message this server took out of Gmail's Trash or Spam, and when (`std.perf.now_ns`).
+@derive(Copy)
+pub struct Restored {
+    message: u64
+    at_ns: u64
+}
+
+/// The queue and the jobs, beside the rest of the server's state.
+pub struct WriteState {
+    jobs: Vec<WriteJob>
+    queue: Vec<Work>
+    next: u64
+    stop: bool
+    restored: Vec<Restored>
+    news: Vec<News>
+}
+
+/// How long a message that came out of Gmail's Trash must rest before it can be filed in a
+/// mailbox. Measured: filed 6 s after, Gmail dropped the label again within a minute, and Mail
+/// had said done; filed 180 s after, it stayed (`docs/findings.md`).
+pub const REST_NS: u64 = 180000000000
+
+/// The seconds a message still has to rest; 0 when it may be moved.
+pub fn rest_left(ws: WriteState, message: u64, now_ns: u64) -> u64 {
+    for r in ws.restored {
+        if r.message == message && now_ns >= r.at_ns && now_ns - r.at_ns < REST_NS { return (REST_NS - (now_ns - r.at_ns)) / 1000000000 + 1 }
+    }
+    0
+}
+
+/// Notes that a message is on its way out of Trash, and forgets the ones that have rested.
+pub fn note_restored(mut ws: WriteState, message: u64, now_ns: u64) {
+    let kept: Vec<Restored> = []
+    for r in ws.restored {
+        if r.message != message && now_ns >= r.at_ns && now_ns - r.at_ns < REST_NS { kept.push(Restored { message: r.message, at_ns: r.at_ns }) }
+    }
+    kept.push(Restored { message, at_ns: now_ns })
+    ws.restored = kept
+}
+
+/// The most changes that may wait for Mail at once: more is a client that went wrong.
+pub const QUEUE_CAP: u64 = 200
+/// The most jobs that are remembered; the oldest finished ones are forgotten first.
+pub const JOBS_KEPT: u64 = 500
+/// The most news that waits for the next tick, which comes five times a second.
+const NEWS_KEPT: u64 = 1000
+
+pub fn no_writes() -> WriteState {
+    WriteState { jobs: [], queue: [], next: 1, stop: false, restored: [], news: [] }
+}
+
+fn tell(mut ws: WriteState, event: str, move o: std.bytes.Bytes) {
+    finish(mut o)
+    // The tick takes the news away; should it ever not, the oldest half goes.
+    if ws.news.len() >= NEWS_KEPT { ws.news = ws.news.slice(ws.news.len() / 2, ws.news.len()) }
+    ws.news.push(News { event: event.clone(), data: std.bytes.Bytes.into_str_lossy(move o) })
+}
+
+fn put_job(mut o: std.bytes.Bytes, j: WriteJob) {
+    o.push_byte('{')
+    j_num(mut o, "id", j.id)
+    j_str(mut o, "kind", j.kind)
+    j_str(mut o, "status", j.status)
+    j_str(mut o, "error", j.error)
+    if j.draft > 0 { j_int(mut o, "draft", j.draft) }
+    if j.message.len() > 0 {
+        j_str(mut o, "message", j.message)
+        j_str(mut o, "action", j.action)
+    }
+    close(mut o, '}')
+}
+
+/// Tells the listeners how a draft stands now: its number, revision and state, and no more.
+/// `deleted` is the state of one that is gone.
+pub fn tell_draft(mut ws: WriteState, id: i64, revision: i64, state: str) {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    j_int(mut o, "id", id)
+    j_int(mut o, "revision", revision)
+    j_str(mut o, "state", state)
+    close(mut o, '}')
+    tell(mut ws, "draft", move o)
+}
+
+fn waiting(status: str) -> bool {
+    status == "queued" || status == "running"
+}
+
+fn new_job(mut ws: WriteState, kind: str, draft: i64, message: str, action: str) -> u64 {
+    while ws.jobs.len() >= JOBS_KEPT && !waiting(ws.jobs[0].status) {
+        let gone = try { let _ = ws.jobs.remove(0)?; true } catch { std.NotFound => false }
+        if !gone { break }
+    }
+    let id = ws.next
+    ws.next += 1
+    ws.jobs.push(WriteJob { id, kind: kind.clone(), status: "queued", error: "", draft, message: message.clone(), action: action.clone() })
+    let o = std.bytes.Bytes.new()
+    put_job(mut o, ws.jobs[ws.jobs.len() - 1])
+    tell(mut ws, "job", move o)
+    id
+}
+
+pub fn enqueue_action(mut ws: WriteState, message: u64, action: str, mailbox: str) -> u64 {
+    let job = new_job(mut ws, "action", 0, key_text(message), action)
+    ws.queue.push(Work { job, kind: "action", draft: 0, message, action: action.clone(), mailbox: mailbox.clone() })
+    job
+}
+
+pub fn enqueue_send(mut ws: WriteState, draft: i64) -> u64 {
+    let job = new_job(mut ws, "send", draft, "", "")
+    ws.queue.push(Work { job, kind: "send", draft, message: 0, action: "", mailbox: "" })
+    job
+}
+
+pub fn set_job(mut ws: WriteState, id: u64, status: str, error: str) {
+    for i in 0..ws.jobs.len() {
+        if ws.jobs[i].id == id {
+            ws.jobs[i].status = status.clone()
+            ws.jobs[i].error = error.clone()
+            let o = std.bytes.Bytes.new()
+            put_job(mut o, ws.jobs[i])
+            tell(mut ws, "job", move o)
+        }
+    }
+}
+
+/// The oldest waiting work, marked as running: changes reach Mail in the order they were asked.
+pub fn take_next(mut ws: WriteState) -> Option<Work> {
+    if ws.stop || ws.queue.len() == 0 { return .None }
+    let w = try { ws.queue.remove(0)? } catch { std.NotFound => return .None }
+    set_job(mut ws, w.job, "running", "")
+    Option.Some(w)
+}
+
+fn job_route(st: State, id: str, mut o: std.bytes.Bytes) -> u16 {
+    let jid = std.num.parse_u64(id) ?? 0
+    for j in st.writes.jobs {
+        if j.id == jid {
+            put_job(mut o, j)
+            return 200
+        }
+    }
+    problem(mut o, 404, "not_found", "no such job")
+}

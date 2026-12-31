@@ -1,0 +1,63 @@
+namespace applemaild
+
+fn tidy(v: str) -> str {
+    match recipients(v) {
+        .Some(list) => recipients_text(list),
+        .None => "refused",
+    }
+}
+
+test "recipients: an address is one address" {
+    for good in ["a@b.c", "first.last+tag@sub.example.com", "x_y-z@example.co.uk", "A@B"] {
+        assert one_address(good)
+    }
+    for bad in ["", "a", "@", "a@", "@b", "a@@b", "a@b@c", "a b@c.d", "Name <a@b.c>", "<a@b.c>", "a@b.c,d@e.f", "a@b.c;d@e.f", "\"a\"@b.c", "a@b.c\n", "a\\@b.c", "é@b.c", "a@b.c (me)"] {
+        assert !one_address(bad)
+    }
+}
+
+test "recipients: a list of recipients is tidied, or refused whole" {
+    assert tidy("") == ""
+    assert tidy("  ") == ""
+    assert tidy("a@b.c") == "a@b.c"
+    assert tidy(" a@b.c ,  d@e.f,") == "a@b.c, d@e.f"
+    assert tidy(",,a@b.c,,") == "a@b.c"
+    assert tidy("a@b.c d@e.f") == "refused"
+    assert tidy("nobody") == "refused"
+}
+
+test "recipients: a recipient may have a name" {
+    assert tidy("Ann Lee <ann@b.c>") == "Ann Lee <ann@b.c>"
+    assert tidy("  Ann Lee   <  ann@b.c  > , d@e.f") == "Ann Lee <ann@b.c>, d@e.f"
+    assert tidy("<ann@b.c>") == "ann@b.c"
+    assert tidy("\"Ann Lee\" <ann@b.c>") == "Ann Lee <ann@b.c>"
+    // A comma inside quotes belongs to the name, and the quotes come back with it.
+    assert tidy("\"Lee, Ann\" <ann@b.c>, d@e.f") == "\"Lee, Ann\" <ann@b.c>, d@e.f"
+    assert tidy(tidy("\"Lee, Ann\" <ann@b.c>, d@e.f")) == "\"Lee, Ann\" <ann@b.c>, d@e.f"
+    assert tidy("Zoë Müller <z@b.c>") == "Zoë Müller <z@b.c>"
+    let list = recipients("\"Lee, Ann\" <ann@b.c>, d@e.f") ?? []
+    assert list.len() == 2 && list[0].name == "Lee, Ann" && list[0].address == "ann@b.c" && list[1].name == ""
+    assert recipients_lines(list) == "Lee, Ann\tann@b.c\n\td@e.f\n"
+    assert recipients_lines([]) == ""
+}
+
+test "recipients: a name cannot smuggle in a second recipient or a line" {
+    for bad in ["Ann <ann@b.c> <x@y.z>", "Ann <x@y.z", "Ann x@y.z>", "\"Ann <ann@b.c>", "Ann \"The\" Lee <ann@b.c>", "Ann <a@b.c> Lee", "Ann\tLee <ann@b.c>", "Ann\nx@y.z <ann@b.c>", "Ann\\ <ann@b.c>", "A<B <ann@b.c>", "Ann <ann@b.c, x@y.z>", "Ann <>", "<>", "\"a@b.c, x@y.z"] {
+        assert tidy(bad) == "refused"
+    }
+}
+
+test "recipients: recipients the server fills in are never more than a client may send back" {
+    let many: Vec<mime.Addr> = []
+    let n: u64 = 0
+    while n < 400 {
+        many.push(someone("Somebody With A Name", "person${n}@a-long-domain.example.org"))
+        n += 1
+    }
+    let text = recipients_that_fit(many)
+    assert text.len() <= LINE_CAP && text.len() > LINE_CAP - 100
+    assert recipients(text) is .Some(_)
+    assert text.starts_with("Somebody With A Name <person0@a-long-domain.example.org>, ")
+    let few: Vec<mime.Addr> = [someone("Bo", "bo@x.org")]
+    assert recipients_that_fit(few) == "Bo <bo@x.org>"
+}

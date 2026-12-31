@@ -13,7 +13,7 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
 - HTML bodies for drafts: today the text is plain.
 - A way to send that shows no window and does not wear Mail out: none exists in Mail's
   scripting, and the Shortcuts action "Send Email" is that same scripting
-  (`docs/findings.md`). A Mail started hidden shows no window; once its window was shown it
+  (`docs/findings/sending.md`). A Mail started hidden shows no window; once its window was shown it
   does, also when hidden again, until it is quit and started hidden. Open: whether applemaild
   should say so in `/v1/health` (`just doctor` does). The lost thread is gone on a Mac where the system feature
   flag `Mail/Linwood` is off (6 of 6 sends, after a restart of the Mac); that is a change
@@ -23,11 +23,13 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
   client fetching it first.
 - Drafts are applemaild's own: they are not in Mail's Drafts, so not on other devices, and
   Mail's own drafts cannot be changed or sent from here.
+- `to`, `cc` and `bcc` given as a JSON list instead of text are ignored without a word: the draft
+  is made with no recipient. It should be a 400, or be taken.
 - A sender name per draft: Mail uses the name the account has.
 - The other addresses of an account (aliases, or a login that is not the address): a reply
   fills `from` and leaves "yourself" out only for the address the account signs in with.
 - A file of a draft stands before the text in the mail that goes out, and the plain-text part
-  has a placeholder line for it there: the text is a signature (`docs/findings.md`), and Mail
+  has a placeholder line for it there: the text is a signature (`docs/findings/sending.md`), and Mail
   puts a signature last.
 - Archive on Gmail, and a move out of Gmail's Trash straight into a mailbox: Mail's scripting
   cannot do them (`not_possible`). Gmail's own API could, with a permission that can change mail.
@@ -37,8 +39,8 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
 - No limit on how many drafts there are, or on how much their files take together: a token
   that may write drafts can fill the disk, 25 MB a draft.
 - A send that fails after Mail made the message leaves that message in Mail's Drafts
-  (`docs/findings.md`); nothing tidies it away.
-- **Sending by script wears Mail out** (`docs/findings.md`): each message made by script
+  (`docs/findings/sending.md`); nothing tidies it away.
+- **Sending by script wears Mail out** (`docs/findings/sending.md`): each message made by script
   costs Mail one or two threads, and after 30 to 60 since Mail was opened it answers no script. Today a
   job then says so (`askFirst`). Open: count the messages made since Mail
   started (Mail's process id and start time tell a new Mail) and say in `/v1/health` how many

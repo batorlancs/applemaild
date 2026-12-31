@@ -62,7 +62,7 @@ memory with it, on this mailbox.
   the tuning half.
 - **SQLite trigram index**: any 3 letters in a row, but 782 MB on disk and 52 s to build. The
   ranked index finds parts of words without it.
-- **The first word index in Blood** (`server/wordindex.blood`): whole words, no order. Taken out
+- **The first word index in Blood** (`wordindex.blood`): whole words, no order. Taken out
   of the program; commit `d474cfb` has it.
 
 ## Reproduce

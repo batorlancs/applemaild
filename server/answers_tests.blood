@@ -1,0 +1,82 @@
+namespace applemaild
+
+/// Who a reply goes to, in one line: `to | cc`.
+fn reply_text(from: mime.Addr, reply_to: Vec<mime.Addr>, own: str, all: bool) -> str {
+    let tos: Vec<mime.Addr> = [someone("Me", "me@x.org"), someone("Bo", "bo@x.org")]
+    let ccs: Vec<mime.Addr> = [someone("", "cy@x.org"), someone("Ann", "ANN@x.org")]
+    let (to_list, cc_list) = reply_people(from, reply_to, tos, ccs, own, all)
+    "${recipients_text(to_list)} | ${recipients_text(cc_list)}"
+}
+
+test "answers: a reply goes to the sender, or to where the sender asks" {
+    let ann = someone("Ann", "ann@x.org")
+    assert reply_text(ann, [], "me@x.org", false) == "Ann <ann@x.org> | "
+    assert reply_text(ann, [someone("The List", "list@x.org")], "me@x.org", false) == "The List <list@x.org> | "
+    // A reply-to that Mail could not be given is no reply-to.
+    assert reply_text(ann, [someone("", "nowhere")], "me@x.org", false) == "Ann <ann@x.org> | "
+}
+
+test "answers: a reply to all adds everyone else once, and not oneself" {
+    let ann = someone("Ann", "ann@x.org")
+    // Ann is in cc again under another spelling, and I am in to under another one.
+    assert reply_text(ann, [], "ME@x.org", true) == "Ann <ann@x.org> | Bo <bo@x.org>, cy@x.org"
+    assert reply_text(ann, [someone("The List", "list@x.org")], "me@x.org", true) == "The List <list@x.org> | Bo <bo@x.org>, cy@x.org, Ann <ANN@x.org>"
+    // An account whose address is not known takes nobody off.
+    assert reply_text(ann, [], "", true) == "Ann <ann@x.org> | Me <me@x.org>, Bo <bo@x.org>, cy@x.org"
+}
+
+test "answers: a reply to one's own message goes to the people it went to" {
+    let me = someone("Me", "me@x.org")
+    assert reply_text(me, [], "me@x.org", false) == "Me <me@x.org>, Bo <bo@x.org> | "
+    assert reply_text(me, [], "me@x.org", true) == "Me <me@x.org>, Bo <bo@x.org> | cy@x.org, Ann <ANN@x.org>"
+}
+
+test "answers: what Mail's index says of people is not trusted as it is" {
+    let nobody: Vec<mime.Addr> = []
+    let list: Vec<mime.Addr> = []
+    add_people(mut list, [someone("Evil \"Q\" <x@y.z>", "ann@x.org"), someone("Line\nBreak", "bo@x.org"), someone("Ok", "not an address"), someone("Ok", "a@b.c, d@e.f"), someone("  Cy  ", "cy@x.org")], nobody, "")
+    assert recipients_text(list) == "ann@x.org, bo@x.org, Cy <cy@x.org>"
+    // And what comes out can always be read back as it is.
+    assert (recipients(recipients_text(list)) ?? []).len() == 3
+}
+
+test "answers: the subject of an answer gets its word once" {
+    assert answer_subject("Lunch", false) == "Re: Lunch"
+    assert answer_subject("  Lunch ", false) == "Re: Lunch"
+    assert answer_subject("Re: Lunch", false) == "Re: Lunch"
+    assert answer_subject("RE: Lunch", false) == "RE: Lunch"
+    assert answer_subject("Fwd: Lunch", false) == "Re: Fwd: Lunch"
+    assert answer_subject("", false) == "Re: "
+    assert answer_subject("Lunch", true) == "Fwd: Lunch"
+    assert answer_subject("FW: Lunch", true) == "FW: Lunch"
+    assert answer_subject("fwd: Lunch", true) == "fwd: Lunch"
+    assert answer_subject("Re: Lunch", true) == "Fwd: Re: Lunch"
+}
+
+test "answers: the message under a reply is quoted line by line" {
+    let day: i64 = 86400
+    assert reply_quote(someone("Ann", "ann@x.org"), 365 * day + 5, "one\n\n  two  \n") == "\n\nOn 1971-01-01, Ann <ann@x.org> wrote:\n> one\n>\n>   two\n"
+    assert reply_quote(someone("", "ann@x.org"), 0, "x") == "\n\nOn 1970-01-01, ann@x.org wrote:\n> x\n"
+    // A time that makes no sense is no reason to fail.
+    assert reply_quote(someone("", "ann@x.org"), -5, "x").starts_with("\n\nOn 1970-01-01, ")
+    assert reply_quote(someone("", "ann@x.org"), std.i64.MAX, "x").contains(" wrote:\n> x\n")
+}
+
+test "answers: the message under a forward comes with its own lines of who and what" {
+    let said = forward_quote(someone("Ann", "ann@x.org"), [someone("Me", "me@x.org"), someone("", "bo@x.org")], [], 86400, "Lunch", "  one\ntwo\n\n")
+    assert said == "\n\n---------- Forwarded message ----------\nFrom: Ann <ann@x.org>\nDate: 1970-01-02\nSubject: Lunch\nTo: Me <me@x.org>, bo@x.org\n\none\ntwo\n"
+    let with_cc = forward_quote(someone("Ann", "ann@x.org"), [], [someone("", "cy@x.org")], 0, "S", "t")
+    assert with_cc.contains("\nSubject: S\nCc: cy@x.org\n\nt\n") && !with_cc.contains("To:")
+}
+
+test "answers: a copy to oneself of one's own message is not asked for again" {
+    let me = someone("Me", "me@x.org")
+    let tos: Vec<mime.Addr> = [someone("Bo", "bo@x.org")]
+    let ccs: Vec<mime.Addr> = [someone("Me", "ME@x.org"), someone("Cy", "cy@x.org")]
+    let (to_list, cc_list) = reply_people(me, [], tos, ccs, "me@x.org", true)
+    assert "${recipients_text(to_list)} | ${recipients_text(cc_list)}" == "Bo <bo@x.org> | Cy <cy@x.org>"
+    // A message one sent to oneself is still answered to oneself.
+    let own_tos: Vec<mime.Addr> = [someone("Me", "me@x.org")]
+    let (to_self, _) = reply_people(me, [], own_tos, [], "me@x.org", false)
+    assert recipients_text(to_self) == "Me <me@x.org>"
+}

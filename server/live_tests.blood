@@ -1,16 +1,12 @@
 namespace applemaild
 
 fn no_mail() -> Snapshot {
-    Snapshot {
-        accounts: [], mailboxes: [], addr_name: [], addr_mail: [], subjects: [], addr_fold: [], subject_fold: [], addr_blob: [], addr_ends: [], subject_blob: [], subject_ends: [],
-        rowid: [], key: [], mailbox: [], subject: [], prefix: [], prefixes: [], sender: [], received: [], sent: [], bits: [], size: [], conversation: [], files: [],
-        recip_from: [], recip_addr: [], recip_kind: [], label_from: [], label_box: [], in_mailbox: [], by_rowid: [], by_key: Map.new(), by_conversation: Map.new(), load_ns: 0,
-    }
+    Snapshot.empty()
 }
 
 fn quiet_state(revision: u64) -> State {
     let cfg = Config { index: "", mail_root: "", accounts_db: "", data_dir: "", port: 8025, auto_index: false, control_mail: false, check_every_s: 0, check_locked_s: 0, keep_mail: false, program: "", allow_mcp_send: false }
-    State.new(move cfg, ApiTokens { read: "t".clone(), actions: "", send: "" }, no_mail(), revision, 0, 0, 0)
+    State.new(move cfg, ApiTokens { read: "t", actions: "", send: "" }, no_mail(), revision, 0, 0, 0)
 }
 
 fn some_changes(n: u64) -> Vec<Change> {

@@ -1,0 +1,97 @@
+namespace applemaild
+
+test "jobs: jobs run in the order they were asked" {
+    let ws = no_writes()
+    let a = enqueue_action(mut ws, 11, "archive", "")
+    let b = enqueue_send(mut ws, 7)
+    let c = enqueue_action(mut ws, 11, "read", "")
+    assert a == 1 && b == 2 && c == 3
+    assert ws.jobs[0].status == "queued" && ws.jobs[2].status == "queued"
+    let first = take_next(mut ws) ?? Work { job: 0, kind: "", draft: 0, message: 0, action: "", mailbox: "" }
+    assert first.job == a && first.action == "archive" && first.message == 11
+    assert ws.jobs[0].status == "running" && ws.jobs[1].status == "queued"
+    set_job(mut ws, a, "done", "")
+    let second = take_next(mut ws) ?? Work { job: 0, kind: "", draft: 0, message: 0, action: "", mailbox: "" }
+    assert second.job == b && second.kind == "send" && second.draft == 7
+    set_job(mut ws, b, "unknown", "late")
+    assert ws.jobs[1].status == "unknown" && ws.jobs[1].error == "late"
+    let third = take_next(mut ws) ?? Work { job: 0, kind: "", draft: 0, message: 0, action: "", mailbox: "" }
+    assert third.job == c
+    assert take_next(mut ws) is .None
+}
+
+test "jobs: a stopped worker takes nothing" {
+    let ws = no_writes()
+    let _ = enqueue_action(mut ws, 1, "read", "")
+    ws.stop = true
+    assert take_next(mut ws) is .None
+    assert ws.jobs[0].status == "queued"
+}
+
+test "jobs: old finished jobs are forgotten, waiting ones never" {
+    let ws = no_writes()
+    let kept = enqueue_action(mut ws, 1, "read", "")
+    for _ in 0..JOBS_KEPT * 2 {
+        let id = enqueue_action(mut ws, 1, "read", "")
+        // Finish every job but the very first, and take it off the queue.
+        set_job(mut ws, id, "done", "")
+        let _ = ws.queue.pop()?
+    }
+    // The oldest job still waits, so nothing before it could be dropped: the list only grows
+    // until that one is done.
+    assert ws.jobs[0].id == kept && ws.jobs[0].status == "queued"
+    set_job(mut ws, kept, "done", "")
+    let last = enqueue_action(mut ws, 1, "read", "")
+    assert ws.jobs.len() <= JOBS_KEPT
+    assert ws.jobs[ws.jobs.len() - 1].id == last
+    assert ws.jobs[0].id != kept
+}
+
+test "jobs: a message out of Gmail's Trash rests before it is moved again" {
+    let ws = no_writes()
+    let second: u64 = 1000000000
+    assert rest_left(ws, 7, 50 * second) == 0
+    note_restored(mut ws, 7, 100 * second)
+    assert rest_left(ws, 7, 100 * second) == 181
+    assert rest_left(ws, 7, 106 * second) == 175
+    assert rest_left(ws, 7, 279 * second) == 2
+    assert rest_left(ws, 7, 280 * second) == 0
+    assert rest_left(ws, 7, 5000 * second) == 0
+    // Another message is not held up, and a clock that reads earlier holds nobody.
+    assert rest_left(ws, 8, 106 * second) == 0
+    assert rest_left(ws, 7, 99 * second) == 0
+    // Restored again: the rest starts again. Those that have rested are forgotten.
+    note_restored(mut ws, 8, 200 * second)
+    note_restored(mut ws, 7, 250 * second)
+    assert ws.restored.len() == 2
+    assert rest_left(ws, 7, 300 * second) == 131
+    note_restored(mut ws, 9, 1000 * second)
+    assert ws.restored.len() == 1
+}
+
+test "jobs: every step of a job and of a draft is news for the listeners" {
+    let ws = no_writes()
+    let a = enqueue_action(mut ws, 11, "flag", "")
+    let b = enqueue_send(mut ws, 7)
+    assert ws.news.len() == 2
+    assert ws.news[0].event == "job"
+    assert ws.news[0].data == "{\"id\":1,\"kind\":\"action\",\"status\":\"queued\",\"error\":\"\",\"message\":\"${key_text(11)}\",\"action\":\"flag\"}"
+    assert ws.news[1].data == "{\"id\":2,\"kind\":\"send\",\"status\":\"queued\",\"error\":\"\",\"draft\":7}"
+    let _ = take_next(mut ws) ?? Work { job: 0, kind: "", draft: 0, message: 0, action: "", mailbox: "" }
+    assert ws.news.len() == 3 && ws.news[2].data.contains("\"id\":1,") && ws.news[2].data.contains("\"status\":\"running\"")
+    set_job(mut ws, a, "failed", "Mail is not running")
+    assert ws.news.len() == 4 && ws.news[3].data.contains("\"status\":\"failed\",\"error\":\"Mail is not running\"")
+    set_job(mut ws, 99, "done", "")
+    assert ws.news.len() == 4
+    tell_draft(mut ws, 7, 3, "sent")
+    assert ws.news[4].event == "draft" && ws.news[4].data == "{\"id\":7,\"revision\":3,\"state\":\"sent\"}"
+    assert b == 2
+    // Nobody takes the news away: it does not grow without end, and the newest is kept.
+    let n: i64 = 0
+    while n < 5000 {
+        tell_draft(mut ws, n, 1, "draft")
+        n += 1
+    }
+    assert ws.news.len() <= 1000
+    assert ws.news[ws.news.len() - 1].data == "{\"id\":4999,\"revision\":1,\"state\":\"draft\"}"
+}

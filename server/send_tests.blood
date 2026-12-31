@@ -1,0 +1,162 @@
+namespace applemaild
+
+// A send from the request to the script, with a Mail that is made up: the real routes, the real
+// store in a folder of its own and the real worker, and in Mail's place a list of what it was
+// asked. This is where "nothing goes out twice" is proven, because no test may ask the real Mail.
+
+/// The made-up Mail. It keeps what it was asked to send and what it said, a line each, in `asked` in its
+/// folder, and takes how to answer from the last line of `answers`: a status and a number. With
+/// none left it answers `done`.
+layer FakeMail(dir: str): mailapp.Change needs { std.sys.Fs } {
+    fn change(_args: Vec<str>) -> mailapp.Said { mailapp.Said { status: "done", error: "", number: 0 } }
+
+    fn send(args: Vec<str>) -> mailapp.Said {
+        let left = lines_of(dir, "answers")
+        let answer = if left.len() == 0 { "done 0" } else { left[left.len() - 1].clone() }
+        if left.len() > 0 { put_lines(dir, "answers", [left.slice(0, left.len() - 1)]) }
+        let words = answer.split(" ")
+        put_lines(dir, "asked", [lines_of(dir, "asked"), ["${args[4]}: ${words[0]}"]])
+        mailapp.Said { status: words[0].clone(), error: "", number: std.num.parse_i64(words[1]) ?? 0 }
+    }
+}
+
+fn lines_of(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    [l.clone() for l in (std.sys.Fs.read_text("${dir}/${name}") ?? "").split("\n") if l.len() > 0]
+}
+
+fn put_lines(dir: str, name: str, parts: Vec<Vec<str>>) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for p in parts { for l in p { out.push_str(l); out.push_byte(10) } }
+    std.sys.Fs.write("${dir}/${name}", out.view_of().to_vec()) ?? ()
+}
+
+fn real_config(data_dir: str) -> Config {
+    Config { index: "", mail_root: "", accounts_db: "", data_dir: data_dir.clone(), port: 8025, auto_index: false, control_mail: true, check_every_s: 0, check_locked_s: 0, keep_mail: false, program: "", allow_mcp_send: false }
+}
+
+fn fresh_state(cfg: Config) -> State {
+    State.new(cfg.clone(), ApiTokens { read: "t", actions: "", send: "" }, no_mail(), 1, 0, 0, 0)
+}
+
+/// One request to a write route: its status.
+fn ask_route(state: std.sync.Shared<std.sync.Mutex<State>>, route: u32, id: i64, query: str, body: str, key: str) -> u16 needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(state, { mut st =>
+        let o = std.bytes.Bytes.new()
+        answer_write(mut st, route, "${id}", "", query, body, key, mut o)
+    })
+}
+
+/// Lets the worker do everything that waits.
+fn work_off(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>) needs { mailapp.Change, sqlite3.Lib, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while true {
+        let next: Option<Work> = std.sync.Shared.with_mutex(state, { mut st => take_next(mut st.writes) })
+        let .Some(w) = next else { return }
+        do_work(cfg, state, w)
+    }
+}
+
+const COMPLETE: str = "{\"from\":\"me@x.org\",\"to\":\"a@x.org\",\"subject\":\"d1 r1\"}"
+
+test "send: whatever happens in whatever order, no draft goes out twice" (seed: u64) {
+    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("applemaild-send")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let cfg = real_config(dir.path())
+        let state = std.sync.Shared.new_mutex(fresh_state(cfg))
+        defer std.sync.Shared.release_mutex(move state)
+        let x = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1
+        provide { FakeMail(cfg.data_dir.clone()) } {
+            assert ask_route(state, DRAFT_CREATE, 0, "", COMPLETE, "") == 201
+            // The subject names the revision, so what Mail was given says which one went out.
+            let ended_at: Option<i64> = .None
+            for step in 0..60 {
+                x = x ^ (x << 13)
+                x = x ^ (x >> 7)
+                x = x ^ (x << 17)
+                let .Some(d) = draft_get(cfg.data_dir, 1)? else { assert false; return }
+                let over = d.state == "sent" || d.state == "unknown"
+                if over && ended_at is .None { ended_at = Option.Some(d.revision) }
+                let what = (x >> 20) % 7
+                if what == 0 {
+                    let status = ask_route(state, DRAFT_EDIT, 1, "rev=${d.revision}", "{\"subject\":\"d1 r${d.revision + 1}\"}", "")
+                    assert status == (if d.state == "draft" || d.state == "failed" { 200u16 } else { 409u16 })
+                } else if what == 1 || what == 2 {
+                    let status = ask_route(state, DRAFT_SEND, 1, "confirm=${d.revision}", "", "key-${step}")
+                    assert status == (if d.state == "draft" || d.state == "failed" { 202u16 } else { 409u16 })
+                } else if what == 3 {
+                    // An agreement to an older revision sends nothing.
+                    assert ask_route(state, DRAFT_SEND, 1, "confirm=${d.revision - 1}", "", "") == 409
+                } else if what == 4 {
+                    // The server dies with whatever was waiting, and starts again.
+                    std.sync.Shared.with_mutex(state, { mut st => st = fresh_state(cfg) })
+                    let _ = draft_recover(cfg.data_dir)?
+                } else if what == 5 {
+                    // Work that is in the queue twice, however it got there.
+                    std.sync.Shared.with_mutex(state, { mut st => let _ = enqueue_send(mut st.writes, 1) })
+                    work_off(cfg, state)
+                } else {
+                    let how = if (x >> 40) % 3 == 0 { "failed 1003" } else if (x >> 40) % 3 == 1 { "unknown 0" } else { "done 0" }
+                    put_lines(cfg.data_dir, "answers", [[how.clone()]])
+                    work_off(cfg, state)
+                    put_lines(cfg.data_dir, "answers", [])
+                }
+            }
+            let .Some(last) = draft_get(cfg.data_dir, 1)? else { assert false; return }
+            // Sent, or nobody knows: it stays so, at the revision it had.
+            if ended_at is .Some(rev) { assert last.revision == rev && (last.state == "sent" || last.state == "unknown") }
+            // Mail may say no any number of times. Anything else it says is the end.
+            let asked = lines_of(cfg.data_dir, "asked")
+            for i in 0..asked.len() {
+                if !asked[i].ends_with(": failed") { assert i == asked.len() - 1 && asked[i].starts_with("${last.subject}: ") }
+            }
+            if last.state == "sent" { assert asked.len() > 0 && asked[asked.len() - 1] == "${last.subject}: done" }
+        }
+    }
+}
+
+/// Sends one complete draft to a Mail that gives `answers` (the last one first), with the same
+/// work in the queue twice. Gives the draft's state and how often Mail was asked.
+fn one_send(answers: Vec<str>) -> (str, u64) needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { sqlite3.Error, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("applemaild-send")?
+    defer std.r#test.TempDir.close(move dir) ?? ()
+    let cfg = real_config(dir.path())
+    let state = std.sync.Shared.new_mutex(fresh_state(cfg))
+    defer std.sync.Shared.release_mutex(move state)
+    put_lines(cfg.data_dir, "answers", [answers.clone()])
+    let how = provide { FakeMail(cfg.data_dir.clone()) } {
+        let _ = ask_route(state, DRAFT_CREATE, 0, "", COMPLETE, "")
+        let _ = ask_route(state, DRAFT_SEND, 1, "confirm=1", "", "k")
+        std.sync.Shared.with_mutex(state, { mut st => let _ = enqueue_send(mut st.writes, 1) })
+        work_off(cfg, state)
+        if draft_get(cfg.data_dir, 1)? is .Some(d) { d.state.clone() } else { "gone" }
+    }
+    let asked = lines_of(cfg.data_dir, "asked").len()
+    (how, asked)
+}
+
+test "send: one that worked, failed or got no answer is asked of Mail once" {
+    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks } {
+        assert one_send(["done 0"])? == ("sent", 1)
+        assert one_send(["unknown 0"])? == ("unknown", 1)
+        assert one_send(["failed 1003"])? == ("failed", 1)
+    }
+}
+
+test "send: only a message Mail does not have yet is asked for again" {
+    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks } {
+        assert one_send(["done 0", "failed ${mailapp.ANSWERED_GONE}"])? == ("sent", 2)
+    }
+}
+
+test "send: a store that cannot be read is an error, never an empty list" {
+    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("applemaild-send")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        put_lines(dir.path(), "store.db", [["this is not a database, and is long enough to be read as one"]])
+        let state = std.sync.Shared.new_mutex(fresh_state(real_config(dir.path())))
+        defer std.sync.Shared.release_mutex(move state)
+        assert ask_route(state, DRAFTS, 0, "", "", "") == 500
+        assert ask_route(state, DRAFT_GET, 1, "", "", "") == 500
+        assert ask_route(state, DRAFT_CREATE, 0, "", COMPLETE, "") == 500
+    }
+}

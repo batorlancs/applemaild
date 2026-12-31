@@ -2,15 +2,19 @@
 
 The main check is a client that knows the mailbox only from its events: after many random
 changes, dropped connections and a restart of the server, its copy must equal the truth.
+Without `--part` all parts run beside each other.
 """
 import argparse, json, os, random, shutil, socket, sqlite3, statistics, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(__file__))
-from client import Server, Checks, HttpError, all_pages
+from client import Server, Checks, HttpError, all_pages, run_parts
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", default="out/applemaild"); p.add_argument("--fixtures", default="tests/fixtures/out"); p.add_argument("--port", default="0")
 p.add_argument("--steps", type=int, default=60); p.add_argument("--seed", type=int, default=1)
+p.add_argument("--part", default="")
 a = p.parse_args()
+PARTS = ("listeners", "client", "torn", "hidden", "quiet")
+if not a.part: run_parts(__file__, PARTS, [f"--{k}={v}" for k, v in vars(a).items() if k != "part"])
 R = random.Random(a.seed)
 work = tempfile.mkdtemp(prefix="applemaild-live-"); root = os.path.join(work, "mail")
 shutil.copytree(a.fixtures, root)
@@ -86,13 +90,13 @@ class Model:
                 self.mail.pop(ch["id"], None)
         self.rev = d["revision"]
 
+def index_db():
+    """Mail's index in the test folder, to change it the way Mail does."""
+    return sqlite3.connect(os.path.join(root, "V10/MailData/Envelope Index"), isolation_level=None, timeout=5, check_same_thread=False)
 
-c = Checks(); srv = start(); took = []
-try:
-    end = time.time() + 20
-    while time.time() < end and srv.get("/v1/health")["indexed"] < 293: time.sleep(0.1)
-    time.sleep(2.5)  # the server takes the indexer's attachment counts at most every 2 s
 
+def listeners():
+    """The door, the shape of an event, and every listener told of every change."""
     # The door and the shape of the answer.
     for what, head, want in (("no token", {"Authorization": None}, 401), ("a wrong token", {"Authorization": "Bearer x"}, 401), ("a web page", {"Origin": "https://evil.example"}, 403), ("another host", {"Host": "evil.example"}, 403)):
         e = Events(srv, headers=head); c.eq(f"door: {what}", e.status, want); e.close()
@@ -154,8 +158,13 @@ try:
     c.eq("40 listeners at once all hear of new mail", seen, 40)
     c.ok("requests stay quick beside them", srv.time("/v1/messages?limit=50") < 2.0)
     for x in many[20:]: x.close()
+    print(f"  an event arrives {statistics.median(took) * 1000:.0f} ms after Mail's index changed (slowest {max(took) * 1000:.0f} ms)")
 
-    # The client that lives from events alone.
+
+def client():
+    """The client that lives from events alone."""
+    global srv
+    rev = srv.get("/v1/health")["revision"]
     model = Model(); e = Events(srv); drops = restarts = 0
     live = [m["rowid"] for m in truth()["messages"] if not m["deleted"]]
     for step in range(a.steps):
@@ -188,12 +197,14 @@ try:
     # A revision from before the restart never passes for a current one, however much happened.
     c.eq("after a restart: an old revision starts over, in /v1/changes too", srv.get("/v1/changes", since=rev)["reset"], True)
 
-    # Mail writes while the server reads. A message must never be shown without its subject or
-    # sender, which are in other tables: all of one load has to come from the same moment.
-    db = sqlite3.connect(os.path.join(root, "V10/MailData/Envelope Index"), isolation_level=None, timeout=5)
+
+def torn():
+    """Mail writes while the server reads. A message must never be shown without its subject or
+    sender, which are in other tables: all of one load has to come from the same moment."""
+    db, writer = index_db(), index_db()
     cols = lambda t: [r[1] for r in db.execute(f"PRAGMA table_info({t})") if r[1] != "ROWID"]
     like = db.execute("SELECT ROWID, global_message_id, subject, sender FROM messages WHERE deleted=0 AND sender IS NOT NULL AND global_message_id IS NOT NULL ORDER BY ROWID DESC LIMIT 1").fetchone()
-    torn, whole, stop = [], 0, threading.Event(); e.close(); e = Events(srv); e.next()
+    torn, whole, stop = [], 0, threading.Event(); e = Events(srv); e.next()
     def write():
         n = 0
         while not stop.is_set():
@@ -201,7 +212,6 @@ try:
             g = insert("message_global_data", message_id=2**50 + n, message_id_header=f"<hot.{n}@arrival.example>")
             insert("messages", subject=insert("subjects", subject=f"Hot {n}"), sender=insert("addresses", address=f"hot{n}@arrival.example", comment=""), global_message_id=g, subject_prefix="")
             writer.execute("COMMIT"); time.sleep(0.002)
-    writer = sqlite3.connect(os.path.join(root, "V10/MailData/Envelope Index"), isolation_level=None, timeout=5, check_same_thread=False)
     shape = {t: (cols(t), db.execute(f"SELECT {','.join(cols(t))} FROM {t} WHERE ROWID=?", (r,)).fetchone()) for t, r in (("message_global_data", like[1]), ("messages", like[0]), ("subjects", like[2]), ("addresses", like[3]))}
     def insert(table, **new):
         names, vals = shape[table]; d = dict(zip(names, vals)); d.update(new)
@@ -222,8 +232,13 @@ try:
     db.execute("UPDATE messages SET subject=? WHERE ROWID=?", (insert("subjects", subject="Another subject"), row)); got = e.next()
     c.eq("a new subject is a change", got and [(x["what"], x["id"]) for x in got[2]["changes"]], [("changed", key)])
 
-    # Mail writes to its index at every check for new mail. Without news that must not cost a load,
-    # and whatever is news must still be seen, also two opposite changes at the same moment.
+
+def hidden():
+    """Mail writes to its index at every check for new mail. Without news that must not cost a
+    load, and whatever is news must still be seen, also two opposite changes at the same moment."""
+    db = index_db(); e = Events(srv); e.next()
+    # The server knows what the index holds from its first look on: until then any write costs a load.
+    db.execute("UPDATE messages SET flagged=1-flagged WHERE ROWID=(SELECT max(ROWID) FROM messages WHERE deleted=0)")
     while e.next(2): pass
     loads = srv.get("/v1/health")["reloads"]
     db.execute("CREATE TABLE IF NOT EXISTS e2e_noise (x)")
@@ -238,8 +253,8 @@ try:
     c.eq("Mail's own notes cost no look", srv.get("/v1/health")["looks"], looks)
     # But a change that hides between such writes is seen: before, after, in the same transaction,
     # and with the log written back or started over in between.
-    hidden = [r[0] for r in db.execute("SELECT ROWID FROM messages WHERE deleted=0 ORDER BY ROWID LIMIT 24")]; missed = []
-    for n, row in enumerate(hidden):
+    rows_hidden = [r[0] for r in db.execute("SELECT ROWID FROM messages WHERE deleted=0 ORDER BY ROWID LIMIT 24")]; missed = []
+    for n, row in enumerate(rows_hidden):
         if n % 4 == 1: noise(n)
         if n % 6 == 5: db.execute(f"PRAGMA wal_checkpoint({R.choice(['PASSIVE', 'RESTART', 'TRUNCATE'])})").fetchall()
         if n % 4 == 2: db.execute("BEGIN IMMEDIATE"); noise(n)
@@ -259,10 +274,20 @@ try:
                             ("label", "INSERT INTO labels (message_id, mailbox_id) VALUES (?,?)", (rows[2], box)), ("folder", "UPDATE messages SET mailbox=? WHERE ROWID=?", (box, rows[2])), ("deleted", "UPDATE messages SET deleted=1 WHERE ROWID=?", (rows[2],))):
         db.execute(sql, args); got = e.next(4); c.ok(f"seen when it is the only change: {what}", got and len(got[2]["changes"]) >= 1, str(got))
 
-    # A quiet connection says every 15 s that it is alive. And it ends when the server does.
+
+def quiet():
+    """A quiet connection says every 15 s that it is alive. And it ends when the server does."""
+    e = Events(srv); e.next()
     e.next(16.5); c.ok("a sign of life every 15 s", e.comments >= 1, str(e.comments))
     c.ok("the server is still running", srv.alive()); srv.stop(); e.next(2); c.ok("the stream ends with the server", e.closed)
-    print(f"  an event arrives {statistics.median(took) * 1000:.0f} ms after Mail's index changed (slowest {max(took) * 1000:.0f} ms)")
+
+
+c = Checks(); srv = start(); took = []
+try:
+    end = time.time() + 20
+    while time.time() < end and srv.get("/v1/health")["indexed"] < 293: time.sleep(0.1)
+    time.sleep(2.5)  # the server takes the indexer's attachment counts at most every 2 s
+    {"listeners": listeners, "client": client, "torn": torn, "hidden": hidden, "quiet": quiet}[a.part]()
 finally:
     srv.stop(); shutil.rmtree(work, ignore_errors=True)
-c.done("live")
+c.done(f"live {a.part}")

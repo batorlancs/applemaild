@@ -1,0 +1,191 @@
+namespace applemaild
+
+// The routes of drafts and their files, one function each. A store that cannot be read or written
+// fails out of all of them and is answered in one place (`answer_write`): never as an empty list or
+// as a draft that is not there.
+
+const STALE: str = "the draft changed; read it again"
+const NOT_EDITABLE: str = "only a draft can be changed"
+
+/// What a request to a route of drafts holds.
+struct DraftAsk {
+    route: u32
+    id: i64
+    part: str
+    query: [u8]
+    body: [u8]
+    /// The `Idempotency-Key` header of a send, or "".
+    key: str
+    now_s: i64
+}
+
+/// Answers with the draft as it stands, and tells the listeners that it changed.
+fn show_draft(mut st: State, id: i64, left: Vec<str>, mut o: std.bytes.Bytes, status: u16) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let .Some(d) = draft_get(st.cfg.data_dir, id)? else { return problem(mut o, 500, "store_error", "could not read the draft back") }
+    put_draft_with(mut o, d, draft_files(st.cfg.data_dir, id)?, left)
+    tell_draft(mut st.writes, d.id, d.revision, d.state)
+    status
+}
+
+fn list_drafts(st: State, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let list = draft_list(st.cfg.data_dir)?
+    let files = draft_files(st.cfg.data_dir, -1)?
+    o.push_byte('{')
+    open(mut o, "drafts", '[')
+    for d in list { put_draft(mut o, d, files) }
+    close(mut o, ']')
+    close(mut o, '}')
+    200
+}
+
+fn create_draft(mut st: State, ask: DraftAsk, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let d = match draft_fields(ask.body, new_draft(ask.now_s), true) {
+        .Ok(d) => d,
+        .Err(msg) => return problem(mut o, 400, "bad_request", msg),
+    }
+    let carried: Vec<Carried> = []
+    let left: Vec<str> = []
+    if d.kind != "new" {
+        let .Some(i) = find_message(st.snap, d.about) else { return problem(mut o, 404, "not_found", "no such message to answer or pass on") }
+        // Kept by the id that lasts, whichever way the message was named.
+        d.about = key_text(st.snap.key[i])
+        fill_from_message(st.cfg, st.snap, i, ask.body, mut d, mut carried, mut left)
+    }
+    let id = draft_insert(st.cfg.data_dir, d, "")?
+    for f in carried {
+        let .Some(now) = draft_get(st.cfg.data_dir, id)? else { break }
+        let file = draft_file_add(st.cfg.data_dir, id, now.revision, f.name, f.bytes.len().to_i64(), ask.now_s)?
+        if file > 0 && keep_draft_file(st.cfg.data_dir, id, file, f.name, f.bytes) { continue }
+        if file > 0 { draft_file_forget(st.cfg.data_dir, file)? }
+        left.push(f.name.clone())
+    }
+    show_draft(mut st, id, left, mut o, 201)?
+}
+
+fn edit_draft(mut st: State, ask: DraftAsk, d: Draft, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let changed = same_draft(d)
+    changed.updated = ask.now_s
+    let next = match draft_fields(ask.body, changed, false) {
+        .Ok(x) => x,
+        .Err(msg) => return problem(mut o, 400, "bad_request", msg),
+    }
+    if !draft_save(st.cfg.data_dir, d.id, d.revision, next, "")? { return problem(mut o, 409, "stale", STALE) }
+    show_draft(mut st, d.id, [], mut o, 200)?
+}
+
+/// Deleting sends nothing, so everything may go but a draft Mail is being asked to send right
+/// now: a sent one is only a record, and one whose send nobody knows the end of has to leave the
+/// list some day.
+fn delete_draft(mut st: State, d: Draft, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    if d.state == "sending" || !draft_delete(st.cfg.data_dir, d.id)? {
+        return problem(mut o, 409, "not_deletable", "this draft is being sent; it can be deleted when that has ended")
+    }
+    let _ = drop_draft_files(st.cfg.data_dir, d.id)
+    tell_draft(mut st.writes, d.id, d.revision, "deleted")
+    o.push_str("{\"deleted\":true}")
+    200
+}
+
+fn add_file(mut st: State, ask: DraftAsk, d: Draft, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let name = file_name(query_value(ask.query, "name") ?? "")
+    if name.len() == 0 { return problem(mut o, 400, "bad_request", "name is needed: the file's name, one line, up to 200 bytes") }
+    if ask.body.len() == 0 { return problem(mut o, 400, "bad_request", "the file is empty: send its bytes as the body") }
+    let files = draft_files(st.cfg.data_dir, d.id)?
+    let total: u64 = ask.body.len()
+    for f in files { total += f.size.to_u64() }
+    if files.len() >= FILES_MOST || total > FILES_CAP { return problem(mut o, 413, "too_large", "a draft takes up to ${FILES_MOST} files of ${FILES_CAP / 1048576} MB together") }
+    let file = draft_file_add(st.cfg.data_dir, d.id, d.revision, name, ask.body.len().to_i64(), ask.now_s)?
+    if file == 0 { return problem(mut o, 409, "stale", STALE) }
+    if !keep_draft_file(st.cfg.data_dir, d.id, file, name, ask.body) {
+        draft_file_forget(st.cfg.data_dir, file)?
+        return problem(mut o, 500, "cannot_write", "the file could not be written to applemaild's folder")
+    }
+    show_draft(mut st, d.id, [], mut o, 201)?
+}
+
+fn delete_file(mut st: State, ask: DraftAsk, d: Draft, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let file = std.num.parse_i64(ask.part) ?? -1
+    let there = false
+    for f in draft_files(st.cfg.data_dir, d.id)? { if f.id == file { there = true } }
+    if !there { return problem(mut o, 404, "not_found", "this draft has no such file") }
+    if !draft_file_remove(st.cfg.data_dir, d.id, d.revision, file, ask.now_s)? { return problem(mut o, 409, "stale", STALE) }
+    let _ = drop_draft_file(st.cfg.data_dir, d.id, file)
+    show_draft(mut st, d.id, [], mut o, 200)?
+}
+
+fn send_draft(mut st: State, ask: DraftAsk, d: Draft, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let confirm = query_value(ask.query, "confirm") ?? ""
+    if confirm.len() == 0 { return problem(mut o, 400, "confirm_required", "send the draft's revision as confirm") }
+    if (std.num.parse_i64(confirm) ?? -1) != d.revision { return problem(mut o, 409, "stale", STALE) }
+    if !open_draft(d) {
+        // The same key again is the same send: say how it stands, and send nothing twice.
+        if ask.key.len() > 0 && d.send_key == ask.key {
+            let files = draft_files(st.cfg.data_dir, d.id)?
+            o.push_byte('{')
+            j_bool(mut o, "duplicate", true)
+            key(mut o, "draft")
+            put_draft(mut o, d, files)
+            close(mut o, '}')
+            return 200
+        }
+        return problem(mut o, 409, "not_sendable", "this draft is already sending or sent")
+    }
+    if d.to_addr.len() == 0 { return problem(mut o, 400, "bad_request", "a draft needs a recipient in to before it can be sent") }
+    // Without it Mail would pick its default account, and which one that is, nobody asked.
+    if d.sender.len() == 0 { return problem(mut o, 400, "bad_request", "a draft needs the address to send from, in from, before it can be sent") }
+    if d.kind != "new" && find_message(st.snap, d.about) is .None { return problem(mut o, 409, "message_gone", "the message this draft answers or passes on is not in Mail any more") }
+    if !st.cfg.control_mail { return problem(mut o, 409, "not_real_mailbox", "sending needs the real Mail mailbox; --mail and --no-mail keep this server read-only") }
+    if st.writes.queue.len() >= QUEUE_CAP { return problem(mut o, 503, "busy", "too many changes are waiting for Mail; ask again later") }
+    if !draft_begin_send(st.cfg.data_dir, d.id, d.revision, ask.key)? { return problem(mut o, 409, "stale", STALE) }
+    tell_draft(mut st.writes, d.id, d.revision, "sending")
+    let job = enqueue_send(mut st.writes, d.id)
+    o.push_byte('{')
+    j_num(mut o, "job", job)
+    close(mut o, '}')
+    202
+}
+
+fn drafts_route(mut st: State, ask: DraftAsk, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    if ask.route == DRAFTS { return list_drafts(st, mut o)? }
+    if ask.route == DRAFT_CREATE { return create_draft(mut st, ask, mut o)? }
+    let .Some(d) = draft_get(st.cfg.data_dir, ask.id)? else { return problem(mut o, 404, "not_found", "no such draft") }
+    if ask.route == DRAFT_EDIT || ask.route == DRAFT_FILE_ADD || ask.route == DRAFT_FILE_DELETE {
+        if !open_draft(d) { return problem(mut o, 409, "not_editable", NOT_EDITABLE) }
+        if !at_revision(ask.query, d) { return problem(mut o, 409, "stale", STALE) }
+    }
+    if ask.route == DRAFT_EDIT { return edit_draft(mut st, ask, d, mut o)? }
+    if ask.route == DRAFT_DELETE { return delete_draft(mut st, d, mut o)? }
+    if ask.route == DRAFT_FILE_ADD { return add_file(mut st, ask, d, mut o)? }
+    if ask.route == DRAFT_FILE_DELETE { return delete_file(mut st, ask, d, mut o)? }
+    if ask.route == DRAFT_SEND { return send_draft(mut st, ask, d, mut o)? }
+    put_draft(mut o, d, draft_files(st.cfg.data_dir, ask.id)?)
+    200
+}
+
+fn store_problem(mut o: std.bytes.Bytes) -> u16 {
+    o.clear()
+    problem(mut o, 500, "store_error", "applemaild's own store could not be read or written")
+}
+
+/// `GET /v1/drafts/{id}/files/{file}`: the bytes of one file of a draft.
+pub fn draft_file_bytes(st: State, id: str, part: str, mut o: std.bytes.Bytes) -> Reply needs { sqlite3.Lib, std.sys.Fs } {
+    let did = std.num.parse_i64(id) ?? -1
+    let file = std.num.parse_i64(part) ?? -1
+    let files = try { draft_files(st.cfg.data_dir, did)? } catch { sqlite3.Error { .. } => return json(store_problem(mut o)) }
+    for f in files {
+        if f.id != file { continue }
+        let read = try { std.sys.Fs.read_into(draft_file_path(st.cfg.data_dir, did, file, f.name), mut o)?; true } catch { std.sys.IoError { .. } => false }
+        if !read { return json(problem(mut o, 404, "no_file", "the bytes of a file are not kept once its draft is sent")) }
+        return Reply { status: 200, kind: "application/octet-stream", headers: disposition(f.name) }
+    }
+    json(problem(mut o, 404, "not_found", "no such file of a draft"))
+}
+
+/// Answers the routes that change things. The door has already checked the token level.
+pub fn answer_write(mut st: State, route: u32, id: str, part: str, q: [u8], body: [u8], idem: str, mut o: std.bytes.Bytes) -> u16 needs { sqlite3.Lib, std.sys.Fs, std.sys.Clock } {
+    if route == ACTIONS { return action_route(mut st, body, mut o) }
+    if route == JOB { return job_route(st, id, mut o) }
+    if route != DRAFTS && (route < DRAFT_CREATE || route > DRAFT_FILE_DELETE) { return problem(mut o, 404, "not_found", "no such route") }
+    let ask = DraftAsk { route, id: std.num.parse_i64(id) ?? -1, part: part.clone(), query: q, body, key: idem.trim().clone(), now_s: std.time.wall_ns() / 1000000000 }
+    try { drafts_route(mut st, ask, mut o)? } catch { sqlite3.Error { .. } => store_problem(mut o) }
+}

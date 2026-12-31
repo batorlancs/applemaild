@@ -1,15 +1,18 @@
 """The ping from Google (`server/google.blood`), against a pretend Google on this Mac.
 
 Nothing here talks to the real one, and Mail is never told anything: `checks` in /v1/health
-counts how often it would have been.
+counts how often it would have been. Without `--part` all parts run beside each other.
 """
 import argparse, base64, hashlib, http.server, json, os, re, shutil, stat, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
-from client import Server, Checks, free_port
+from client import Server, Checks, free_port, run_parts
 
 p = argparse.ArgumentParser()
 p.add_argument("--binary", default="out/applemaild"); p.add_argument("--fixtures", default="tests/fixtures/out"); p.add_argument("--port", default="0")
+p.add_argument("--part", default="")
 a = p.parse_args()
+PARTS = ("allow", "new_mail", "many", "errors", "busy")
+if not a.part: run_parts(__file__, PARTS, [f"--{k}={v}" for k, v in vars(a).items() if k != "part"])
 work = tempfile.mkdtemp(prefix="applemaild-google-"); root = os.path.join(work, "mail"); data = os.path.join(work, "data"); shutil.copytree(a.fixtures, root)
 SECRET, REFRESH = "SECRET-made-up", "REFRESH-made-up"
 ADDRESS = next(x["user"] for x in json.load(open(root + "/expected.json"))["accounts"] if x["type"] == "gmail")
@@ -84,10 +87,25 @@ def until(what, limit=8.0):
 def add(message_id):
     subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "../fixtures/mutate.py"), "--root", root, "add", "--account", ADDRESS, "--message-id", message_id], check=True, capture_output=True)
 
+kept = os.path.join(data, "google", ADDRESS)
 
-c = Checks(); srv = None
-try:
-    # Allowing an account: the browser goes to Google and comes back with a code.
+
+def start():
+    return Server(a.binary, a.port, mail_root=os.path.join(root, "V10"), accounts=os.path.join(root, "Accounts4.sqlite"), extra=["--data", data, "--google-test", base])
+
+
+def allowed():
+    """A server with the account allowed already; the part `allow` tests how that comes about."""
+    global srv
+    os.makedirs(os.path.dirname(kept), mode=0o700)
+    json.dump({"address": ADDRESS, "client_id": "id.apps.example", "client_secret": SECRET, "refresh_token": REFRESH}, open(kept, "w"))
+    srv = start()
+    c.ok("the server asks by itself", until(lambda: seen().get("state") == "ok"), str(seen()))
+
+
+def allow():
+    """Allowing an account: the browser goes to Google and comes back with a code. And forgetting it."""
+    global srv
     keys = os.path.join(work, "client.json"); json.dump({"installed": {"client_id": "id.apps.example", "project_id": "x", "client_secret": SECRET, "redirect_uris": ["http://localhost"]}}, open(keys, "w"))
     c.eq("allow: a wrong file is refused", run("allow", root + "/expected.json").returncode, 1)
     job = subprocess.Popen([a.binary, "google", "allow", keys, ADDRESS, *FLAGS], stderr=subprocess.PIPE, text=True); url = ""
@@ -102,49 +120,72 @@ try:
     G.mode = "off"  # the user has not switched the Gmail API on yet
     c.ok("allow: the right one is", "Done" in back(state=q["state"], code="CODE/+1")); c.eq("allow: it succeeds", job.wait(20), 0)
     c.eq("allow: it waited for the Gmail API", G.off, 2)
-    kept = os.path.join(data, "google", ADDRESS)
     c.eq("allow: kept so that only the user can read it", (stat.S_IMODE(os.stat(kept).st_mode), stat.S_IMODE(os.stat(os.path.dirname(kept)).st_mode)), (0o600, 0o700))
     c.eq("allow: listed", run("list").stdout.split(), [ADDRESS])
-
-    srv = Server(a.binary, a.port, mail_root=os.path.join(root, "V10"), accounts=os.path.join(root, "Accounts4.sqlite"), extra=["--data", data, "--google-test", base])
+    srv = start()
     c.ok("the server starts asking by itself", until(lambda: seen().get("state") == "ok"), str(seen()))
+    G.log.clear(); c.eq("forget", run("forget", ADDRESS).returncode, 0); c.eq("forget: Google is told", [x[1]["token"] for x in G.log if x[0] == "/revoke"], [REFRESH])
+    c.ok("forget: the file is gone and the asking ends", not os.path.exists(kept) and until(lambda: not srv.get("/v1/health").get("google"), 8)); c.ok("the server is still running", srv.alive())
+
+
+def new_mail():
+    """Mail is told once Gmail shows a new mail to Mail, and again until it has it."""
+    allowed()
     G.log.clear(); time.sleep(7); asks = [x for x in G.log if x[0].endswith("/history")]
     c.ok("it asks every 3 s and nothing else", 2 <= len(asks) <= 3 and len(G.log) == len(asks), str([x[0] for x in G.log]))
     c.eq("it asks only for mail added to the inbox", (asks[0][1]["labelId"], asks[0][1]["historyTypes"]), ("INBOX", "messageAdded"))
     c.eq("no new mail: Mail is not told anything", (seen()["checks"], seen()["arrived"]), (0, 0))
-
-    # A new mail: Mail is told once Gmail shows it to Mail, and again until it has it.
     t = announce("<one@ping.example>"); c.ok("new mail: Mail is told", until(lambda: seen()["checks"] == 1)); took = time.time() - t
     c.ok("new mail: not before 3 s, when Mail would find nothing, and within 6.5 s", 2.8 < took < 6.5, f"{took:.1f} s")
     c.ok("new mail: told again when it did not come", until(lambda: seen()["checks"] == 2)); c.ok("new mail: 6 s later", 5.5 < time.time() - t - took < 7.5)
     add("<one@ping.example>"); c.ok("new mail: noticed when it is there", until(lambda: seen()["arrived"] == 1)); time.sleep(7)
     c.eq("new mail: then it is left alone", seen()["checks"], 2)
+
+
+def many():
+    """What costs no check, many mails at once, and a strange answer."""
+    allowed()
     add("<two@ping.example>"); time.sleep(1.5); announce("<two@ping.example>")
-    c.ok("a mail that Mail already has costs no check", until(lambda: seen()["arrived"] == 2) and seen()["checks"] == 2, str(seen()))
+    c.ok("a mail that Mail already has costs no check", until(lambda: seen()["arrived"] == 1) and seen()["checks"] == 0, str(seen()))
     for n in range(12): announce(f"<many{n}@ping.example>")
-    c.ok("twelve at once: one check", until(lambda: seen()["checks"] == 3)); time.sleep(2); c.eq("twelve at once: still one", seen()["checks"], 3)
+    c.ok("twelve at once: one check", until(lambda: seen()["checks"] == 1)); time.sleep(2); c.eq("twelve at once: still one", seen()["checks"], 1)
     for n in range(12): add(f"<many{n}@ping.example>")
-    c.ok("twelve at once: all there", until(lambda: seen()["arrived"] >= 7), str(seen())); before = seen()["checks"]
+    c.ok("twelve at once: all there", until(lambda: seen()["arrived"] >= 6), str(seen()))
     G.log.clear(); announce("<evil@ping.example>", "../../../revoke?x="); time.sleep(4)
     c.eq("a strange number from Google is never used in an address", [x[0] for x in G.log if not x[0].endswith("/history")], [])
 
-    # Google misbehaves.
+
+def nothing_told():
+    c.eq("nothing of this told Mail anything", seen()["checks"], 0)
+    said = json.dumps(srv.get("/v1/health")) + open(srv.log.name).read()
+    c.ok("no key is in the log or in an answer", not re.search("SECRET|REFRESH|ACCESS", said))
+    c.ok("the server is still running", srv.alive())
+
+
+def errors():
+    """Google misbehaves: a key that ran out, a lost place, nonsense, a permission taken back."""
+    allowed()
     G.access = "changed"; c.ok("an access key that ran out is renewed", until(lambda: any(x[0] == "/token" for x in G.log), 12) and until(lambda: seen()["state"] == "ok", 12), str(seen()))
     G.mode = "forgot"; c.ok("too long away: it starts from now", until(lambda: G.mode == "ok", 12) and until(lambda: seen()["state"] == "ok", 12), str(seen()))
     G.mode = "nonsense"; c.ok("nonsense is survived", until(lambda: seen()["state"] != "ok", 10), str(seen())); G.mode = "ok"; c.ok("and over when Google is well", until(lambda: seen()["state"] == "ok", 15), str(seen()))
+    G.access, G.mode = "changed", "revoked"; c.ok("a permission taken back is told", until(lambda: seen()["state"] == "allow it again", 15), str(seen()))
+    nothing_told()
+
+
+def busy():
+    """A Google that is busy, then slow."""
+    allowed()
     G.mode = "broken"; until(lambda: seen()["state"] == "error 503", 10); G.log.clear(); time.sleep(9)
     c.ok("a busy Google is asked less often", len(G.log) <= 2, str(len(G.log))); c.eq("and the reason is told", seen()["state"], "error 503"); G.mode = "slow"
     until(lambda: any(x[0].endswith("/history") for x in G.log), 40); c.ok("a slow Google does not slow the server", srv.time("/v1/messages?limit=50") < 5.0); G.mode = "ok"
     c.ok("well again", until(lambda: seen()["state"] == "ok", 30), str(seen()))
-    G.access, G.mode = "changed", "revoked"; c.ok("a permission taken back is told", until(lambda: seen()["state"] == "allow it again", 15), str(seen()))
-    c.eq("nothing of this told Mail anything", seen()["checks"], before); G.mode = "ok"
+    nothing_told()
 
-    said = json.dumps(srv.get("/v1/health")) + open(srv.log.name).read() if hasattr(srv, "log") and hasattr(srv.log, "name") else json.dumps(srv.get("/v1/health"))
-    c.ok("no key is in the log or in an answer", not re.search("SECRET|REFRESH|ACCESS", said))
-    G.log.clear(); c.eq("forget", run("forget", ADDRESS).returncode, 0); c.eq("forget: Google is told", [x[1]["token"] for x in G.log if x[0] == "/revoke"], [REFRESH])
-    c.ok("forget: the file is gone and the asking ends", not os.path.exists(kept) and until(lambda: not srv.get("/v1/health").get("google"), 8)); c.ok("the server is still running", srv.alive())
 
+c = Checks(); srv = None
+try:
+    {"allow": allow, "new_mail": new_mail, "many": many, "errors": errors, "busy": busy}[a.part]()
 finally:
     if srv: srv.stop()
     shutil.rmtree(work, ignore_errors=True)
-c.done("google")
+c.done(f"google {a.part}")

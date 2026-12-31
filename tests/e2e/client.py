@@ -181,6 +181,21 @@ class Checks:
         sys.exit(1 if self.failed else 0)
 
 
+def run_parts(script, parts, args):
+    """Runs the parts of a test beside each other, each a process with a server and a folder of
+    its own, and ends with 1 when one failed. A part waits for real timers most of its time, so
+    this takes as long as the slowest and not as long as all."""
+    began = time.time()
+    procs = [(n, subprocess.Popen([sys.executable, script, "--part", n, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for n in parts]
+    failed = []
+    for n, proc in procs:
+        said = proc.communicate()[0]
+        print(said, end="", flush=True)
+        if proc.returncode: failed.append(n)
+    print(f"{os.path.basename(script)}: {len(parts)} parts in {time.time() - began:.0f} s" + (f", FAILED: {', '.join(failed)} (one alone: --part {failed[0]})" if failed else ""))
+    sys.exit(1 if failed else 0)
+
+
 def all_pages(server, url, list_key, **params):
     """Every item of a paged list, following `next`."""
     items, before = [], None

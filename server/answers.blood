@@ -1,0 +1,197 @@
+namespace applemaild
+
+// What a reply or a forward starts with: who it goes to, its subject, the message quoted under
+// it, and for a forward the message's files.
+
+/// The most of a message's text that is put under a reply or a forward.
+const QUOTE_CAP: u64 = 200000
+
+/// A file of a message that goes along with a forward of it.
+struct Carried {
+    name: str
+    bytes: Vec<u8>
+}
+
+fn addr_at(s: Snapshot, a: u32) -> mime.Addr {
+    if a == NONE { return mime.Addr { name: "", address: "" } }
+    mime.Addr { name: s.addr_name[a.to_u64()].clone(), address: s.addr_mail[a.to_u64()].clone() }
+}
+
+/// The recipients of message `i` of one kind: 0 to, 1 cc.
+fn recipients_of(s: Snapshot, i: u64, kind: u64) -> Vec<mime.Addr> {
+    let out: Vec<mime.Addr> = []
+    for r in s.recip_from[i].to_u64()..s.recip_from[i + 1].to_u64() {
+        if s.recip_kind[r].to_u64() == kind { out.push(addr_at(s, s.recip_addr[r])) }
+    }
+    out
+}
+
+fn has_address(list: Vec<mime.Addr>, address: str) -> bool {
+    for p in list { if fold(p.address) == fold(address) { return true } }
+    false
+}
+
+/// Adds the people of `more` who are not in `list` or in `also` yet and are not `own`. An
+/// address Mail could not be given is left out, and a name it could misread is dropped.
+pub fn add_people(mut list: Vec<mime.Addr>, more: Vec<mime.Addr>, also: Vec<mime.Addr>, own: str) {
+    for p in more {
+        if !one_address(p.address) || fold(p.address) == fold(own) { continue }
+        if has_address(list, p.address) || has_address(also, p.address) { continue }
+        list.push(mime.Addr { name: if plain_name(p.name) { p.name.trim().clone() } else { "" }, address: p.address.clone() })
+    }
+}
+
+/// Who a reply goes to. To the sender, or to where the sender asks for replies; a reply to
+/// one's own message goes to the people it went to. `all` adds everyone else the message went
+/// to as cc, without oneself.
+pub fn reply_people(from: mime.Addr, reply_to: Vec<mime.Addr>, tos: Vec<mime.Addr>, ccs: Vec<mime.Addr>, own: str, all: bool) -> (Vec<mime.Addr>, Vec<mime.Addr>) {
+    let to_list: Vec<mime.Addr> = []
+    let cc_list: Vec<mime.Addr> = []
+    let nobody: Vec<mime.Addr> = []
+    let mine = own.len() > 0 && fold(from.address) == fold(own)
+    if mine {
+        // To the people it went to, oneself too when it went to oneself; a copy to oneself
+        // is not asked for again.
+        add_people(mut to_list, tos, nobody, "")
+        if all { add_people(mut cc_list, ccs, to_list, own) }
+        return (to_list, cc_list)
+    }
+    if reply_to.len() > 0 { add_people(mut to_list, reply_to, nobody, "") }
+    if to_list.len() == 0 { add_people(mut to_list, [mime.Addr { name: from.name.clone(), address: from.address.clone() }], nobody, "") }
+    if all {
+        add_people(mut cc_list, tos, to_list, own)
+        add_people(mut cc_list, ccs, to_list, own)
+    }
+    (to_list, cc_list)
+}
+
+/// The subject of a reply or a forward: the message's, with `Re: ` or `Fwd: ` before it unless
+/// it starts that way already.
+pub fn answer_subject(subject: str, forward: bool) -> str {
+    let low = fold(subject.trim())
+    if forward {
+        if low.starts_with("fwd:") || low.starts_with("fw:") { return subject.trim().clone() }
+        return "Fwd: ${subject.trim()}"
+    }
+    if low.starts_with("re:") { return subject.trim().clone() }
+    "Re: ${subject.trim()}"
+}
+
+fn who(p: mime.Addr) -> str {
+    if p.name.len() == 0 { return p.address.clone() }
+    "${p.name} <${p.address}>"
+}
+
+fn who_all(list: Vec<mime.Addr>) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in list {
+        if out.len() > 0 { out.push_str(", ") }
+        out.push_str(who(p))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The day of a time in Unix seconds, as `2026-12-30` (UTC: the hour would need a time zone).
+fn day_of(secs: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(std.num.clamp(secs / 86400, 0, 1000000)))
+}
+
+/// What goes under the text of a reply: who wrote the message and when, and its text with `> `
+/// before every line.
+pub fn reply_quote(from: mime.Addr, secs: i64, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n\nOn ${day_of(secs)}, ${who(from)} wrote:\n")
+    for line in text.trim().split("\n") {
+        let clean = line.trim_end()
+        out.push_str(if clean.len() == 0 { ">" } else { "> " })
+        out.push_str(clean)
+        out.push_byte(10)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// What goes under the text of a forward: the message's own lines of who, when and what, and
+/// its text as it is.
+pub fn forward_quote(from: mime.Addr, tos: Vec<mime.Addr>, ccs: Vec<mime.Addr>, secs: i64, subject: str, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n\n---------- Forwarded message ----------\n")
+    out.push_str("From: ${who(from)}\nDate: ${day_of(secs)}\nSubject: ${subject}\n")
+    if tos.len() > 0 { out.push_str("To: ${who_all(tos)}\n") }
+    if ccs.len() > 0 { out.push_str("Cc: ${who_all(ccs)}\n") }
+    out.push_byte(10)
+    out.push_str(text.trim())
+    out.push_byte(10)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Fills in what a reply or a forward was not given, from message `i`: the account to send
+/// from, who it goes to, the subject, and under the draft's own text the message's (unless
+/// `quote` is false). For a forward it also collects the message's files into `carried`, and
+/// into `left` the names of those that are not on this Mac or would be too much.
+fn fill_from_message(cfg: Config, s: Snapshot, i: u64, body: [u8], mut d: Draft, mut carried: Vec<Carried>, mut left: Vec<str>) needs { std.sys.Fs } {
+    let c = std.json.Cursor.new(body)
+    let home = s.mailboxes[s.mailbox[i].to_u64()]
+    let own = s.accounts[home.account].address.clone()
+    let forward = d.kind == "forward"
+    let from = addr_at(s, s.sender[i])
+    let tos = recipients_of(s, i, 0)
+    let ccs = recipients_of(s, i, 1)
+    let subject = s.subject_of(i)
+    if opt_text(c, "from") is .None && one_address(own) { d.sender = own.clone() }
+    if opt_text(c, "subject") is .None && one_line(subject) {
+        let answer = answer_subject(subject, forward)
+        d.subject = if answer.len() > LINE_CAP { answer[0..answer.floor_char_boundary(LINE_CAP)].clone() } else { answer }
+    }
+    let quote = (try { c.opt_bool("quote")? } catch { std.json.Bad { .. } => .None }) ?? true
+    let opened = open_message(cfg.mail_root, s, i)
+    let reply_to: Vec<mime.Addr> = []
+    let text = ""
+    if opened is .Some(m) {
+        let src: [u8] = m.file.view_range(m.from, m.to)
+        let msg = mime.parse(src)
+        for p in msg.reply_to { reply_to.push(mime.Addr { name: p.name.clone(), address: p.address.clone() }) }
+        if quote {
+            let (read, _) = readable_text(src, msg, true)
+            text = if read.len() > QUOTE_CAP { read[0..read.floor_char_boundary(QUOTE_CAP)].clone() } else { read }
+        }
+        if forward {
+            let total: u64 = 0
+            for f in files_of(msg) {
+                let p = msg.parts[f.part]
+                // What the message shows in its own text, and what is inside a message it
+                // carries, are not its attachments.
+                if f.inside.len() > 0 || is_inline(p) { continue }
+                let name = if p.name.len() > 0 { p.name.clone() } else { "part-${p.number}" }
+                let bytes: Option<Vec<u8>> = .None
+                if !p.cut_out {
+                    if !m.cut { bytes = Option.Some(mime.body_bytes(src, p)) }
+                } else {
+                    let found: Option<str> = if stored_attachment(m.at.attachments, p.number) is .Some(path) { Option.Some(path) } else { fetched_copy(cfg.data_dir, s.key[i], p.name) }
+                    if found is .Some(path) {
+                        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => std.u64.MAX }
+                        if size <= FILES_CAP { bytes = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+                    }
+                }
+                let fits = if bytes is .Some(b) { b.len() > 0 && total + b.len() <= FILES_CAP && carried.len() < FILES_MOST && file_name(name).len() > 0 } else { false }
+                if !fits { left.push(name); continue }
+                if bytes is .Some(b) {
+                    total += b.len()
+                    carried.push(Carried { name: file_name(name), bytes: b })
+                }
+            }
+        }
+    }
+    if !forward {
+        // A message in Sent is one's own, also when it was sent from an address of the account
+        // that is not its login.
+        let me = if home.role == "sent" && one_address(from.address) { from.address.clone() } else { own.clone() }
+        let (to_list, cc_list) = reply_people(from, reply_to, tos, ccs, me, d.kind == "reply_all")
+        if opt_text(c, "to") is .None { d.to_addr = recipients_that_fit(to_list) }
+        if opt_text(c, "cc") is .None { d.cc = recipients_that_fit(cc_list) }
+    }
+    if quote && opened is .Some(_) {
+        let secs = if s.sent[i] > 0 { s.sent[i] } else { s.received[i] }
+        let under = if forward { forward_quote(from, tos, ccs, secs, subject, text) } else { reply_quote(from, secs, text) }
+        if d.body.len() + under.len() <= BODY_CAP { d.body = "${d.body}${under}" }
+    }
+}

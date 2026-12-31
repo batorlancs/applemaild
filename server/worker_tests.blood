@@ -1,0 +1,40 @@
+namespace applemaild
+
+fn send_text(s: Snapshot, d: Draft, files: Vec<str>) -> str {
+    match send_args(s, d, files) {
+        .Ok(args) => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..args.len() {
+                if i > 0 { out.push_byte('|') }
+                out.push_str(args[i].replace("\n", "/").replace("\t", "="))
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+        .Err(why) => "no: ${why}",
+    }
+}
+
+test "worker: what Mail is given for a send is the draft and nothing else" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let d = new_draft(0)
+    d.sender = "me@x.org"
+    d.to_addr = "Ann Lee <a@x.org>, b@x.org"
+    d.bcc = "\"Lee, Bo\" <c@x.org>"
+    d.subject = "S"
+    d.body = "B"
+    assert send_text(s, d, []) == "me@x.org|Ann Lee=a@x.org/=b@x.org/||Lee, Bo=c@x.org/|S|B|new||||"
+    assert send_text(s, d, ["/data/drafts/1/2/a.pdf", "/data/drafts/1/3/b c.txt"]) == "me@x.org|Ann Lee=a@x.org/=b@x.org/||Lee, Bo=c@x.org/|S|B|new||||/data/drafts/1/2/a.pdf//data/drafts/1/3/b c.txt/"
+    // A reply names the message by where it is now; a reply to all is a reply to Mail.
+    d.about = key_text(s.key[g])
+    for kind in ["reply", "reply_all"] {
+        d.kind = kind.clone()
+        assert send_text(s, d, []) == "me@x.org|Ann Lee=a@x.org/=b@x.org/||Lee, Bo=c@x.org/|S|B|reply|G|[Gmail]/All Mail|100|"
+    }
+    d.kind = "forward"
+    assert send_text(s, d, []) == "me@x.org|Ann Lee=a@x.org/=b@x.org/||Lee, Bo=c@x.org/|S|B|forward|G|[Gmail]/All Mail|100|"
+    assert send_text(two_accounts(), d, []) == "no: the message this draft answers or passes on is not in Mail any more"
+    // A row in the store that somebody changed by hand never reaches Mail half read.
+    d.to_addr = "Ann <a@x.org> <z@x.org>"
+    assert send_text(s, d, []).starts_with("no: ")
+}

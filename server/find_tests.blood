@@ -85,7 +85,7 @@ test "find: words with nothing to hold on to do not stop it" {
     provide { std.tasks.PoolTasks } {
         let x = small_index()
         for q in ["a", "ab", "x*", "é", "\u{1F600}", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "日本語", "- - -", "0"] {
-            let _ = rows_for(x, q)
+            assert rows_for(x, q).len() <= x.rows.len()
         }
     }
 }

@@ -101,7 +101,7 @@ fn tokens_or_say(cfg: Config) -> Option<ApiTokens> needs { std.sys.Fs, std.sys.R
     Option.Some(ApiTokens { read, actions, send })
 }
 
-fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsRoots, std.sys.Random, sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsRoots, std.sys.Random, sqlite3.Lib, std.sys.Fs, std.sys.Stdio, mailapp.Ask, mailapp.Change, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let snap = try { Snapshot.load(cfg.index, cfg.accounts_db)? } catch {
         sqlite3.Error { code, message } => {
             std.sys.Stdio.eprintln("applemaild: cannot read ${cfg.index}: ${message} (${code}). Reading Mail's files needs Full Disk Access.")
@@ -118,7 +118,10 @@ fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsR
         std.sys.Stdio.eprintln("applemaild: WARNING: MCP clients with a send token can send mail without asking you (--dangerously-allow-mcp-send).")
     }
     if cfg.auto_index { let _ = start_indexer(cfg) }
-    let _ = draft_recover(cfg.data_dir)
+    let _ = try { draft_recover(cfg.data_dir)? } catch {
+        // They stay `sending`, which cannot be sent again: safe, but nobody is told why.
+        sqlite3.Error { message, .. } => { std.sys.Stdio.eprintln("applemaild: drafts that were being sent when the last server stopped could not be marked: ${message}"); 0u64 }
+    }
     let cfg_copy = cfg.clone()
     let first = State.new(move cfg, move tokens, move snap, born, stamp, std.perf.now_ns(), std.time.wall_ns() / 1000000000)
     first.apply_counts()
@@ -145,7 +148,7 @@ fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsR
 }
 
 /// The server's one thread: answers requests, follows Mail and tells the listeners.
-fn answer_requests(port: u16, state: std.sync.Shared<std.sync.Mutex<State>>, bench: std.sync.Shared<std.sync.Mutex<Bench>>) -> u8 needs { sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+fn answer_requests(port: u16, state: std.sync.Shared<std.sync.Mutex<State>>, bench: std.sync.Shared<std.sync.Mutex<Bench>>) -> u8 needs { sqlite3.Lib, std.sys.Fs, std.sys.Stdio, mailapp.Ask, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     try {
         provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.Memory(http.SseHubConfig {}), Api(state) } {
             provide { Live(state), Tick(state, bench) } {
@@ -162,7 +165,7 @@ fn answer_requests(port: u16, state: std.sync.Shared<std.sync.Mutex<State>>, ben
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sqlite3.Lib, std.tasks.PoolTasks, mailapp.AskMac, mailapp.ChangeMail } {
         let args = std.os.args()
         if has(args, "--help") || has(args, "-h") {
             std.sys.Stdio.write_out(USAGE) ?? ()

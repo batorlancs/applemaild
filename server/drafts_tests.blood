@@ -1,0 +1,91 @@
+namespace applemaild
+
+fn blank_draft() -> Draft {
+    new_draft(0)
+}
+
+fn fields(body: str, base: Draft) -> Draft {
+    match draft_fields(body, base, true) {
+        .Ok(d) => d,
+        .Err(_) => blank_draft(),
+    }
+}
+
+fn fields_error(body: str, base: Draft) -> str {
+    match draft_fields(body, base, true) {
+        .Ok(_) => "",
+        .Err(why) => why,
+    }
+}
+
+test "drafts: a draft takes the fields it is given and keeps the rest" {
+    let d = fields("{\"from\":\" me@example.com \",\"to\":\"a@example.com , b@example.com\",\"subject\":\"Hi\",\"body\":\"one\\ntwo\"}", blank_draft())
+    assert d.sender == "me@example.com"
+    assert d.to_addr == "a@example.com, b@example.com"
+    assert d.subject == "Hi"
+    assert d.body == "one\ntwo"
+    let next = fields("{\"subject\":\"Other\",\"unknown\":1}", d)
+    assert next.subject == "Other"
+    assert next.to_addr == "a@example.com, b@example.com" && next.sender == "me@example.com" && next.body == "one\ntwo"
+    let cleared = fields("{\"cc\":\"\",\"to\":\"\"}", next)
+    assert cleared.to_addr == "" && cleared.subject == "Other"
+}
+
+test "drafts: a draft that Mail could misread is refused" {
+    assert fields_error("[]", blank_draft()) != ""
+    assert fields_error("", blank_draft()) != ""
+    assert fields_error("{\"subject\":\"a\\nBcc: x@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"to\":\"a@example.com\\r\\nb@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"to\":\"Someone <a@example.com> <b@example.com>\"}", blank_draft()) != ""
+    assert fields_error("{\"cc\":\"not an address\"}", blank_draft()) != ""
+    assert fields_error("{\"bcc\":\"a@example.com b@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"from\":\"a@example.com,b@example.com\"}", blank_draft()) != ""
+    assert fields_error("{\"from\":\"Me <a@example.com>\"}", blank_draft()) != ""
+    assert fields_error("{\"to\":\"a@example.com\",\"body\":\"anything\\n\\tgoes \\\"here\\\"\"}", blank_draft()) == ""
+}
+
+test "drafts: which routes need which token" {
+    for route in [HEALTH, ACCOUNTS, MAILBOXES, MESSAGES, MESSAGE, CONVERSATIONS, CONVERSATION, SEARCH, CHANGES, MESSAGE_CONVERSATION, MESSAGE_RAW, MESSAGE_FILE, EVENTS, REFRESH, MCP, MCP_STREAM, JOB] {
+        assert level_for(route) == 0
+    }
+    for route in [ACTIONS, DRAFTS, DRAFT_CREATE, DRAFT_GET, DRAFT_EDIT, DRAFT_DELETE] {
+        assert level_for(route) == 1
+    }
+    assert level_for(DRAFT_SEND) == 2
+}
+
+test "drafts: the name of a file is one line and stays inside its folder" {
+    assert file_name("report 2026.pdf") == "report 2026.pdf"
+    assert file_name("  a.txt ") == "a.txt"
+    assert file_name("Zoë's notes.txt") == "Zoë's notes.txt"
+    assert file_name("../../etc/passwd") == "file.._.._etc_passwd"
+    assert file_name("a/b:c") == "a_b_c"
+    assert file_name(".hidden") == "file.hidden"
+    for bad in ["", "   ", "a\nb", "a\tb", "a\rb"] {
+        assert file_name(bad) == ""
+    }
+    let long = std.bytes.Bytes.new()
+    for _ in 0..201 { long.push_byte('a') }
+    assert file_name(std.bytes.Bytes.into_str_lossy(move long)) == ""
+}
+
+test "drafts: the routes for files need a token that may write drafts" {
+    assert level_for(DRAFT_FILE_ADD) == 1 && level_for(DRAFT_FILE_GET) == 1 && level_for(DRAFT_FILE_DELETE) == 1
+    assert level_for(DRAFT_SEND) == 2 && level_for(JOB) == 0
+}
+
+test "drafts: the text of a draft fits in what one command can be given" {
+    let none: Vec<u8> = []
+    let long = std.bytes.Bytes.new()
+    long.push_str("{\"body\":\"")
+    let n: u64 = 0
+    while n < BODY_CAP + 1 {
+        long.push_byte('x')
+        n += 1
+    }
+    long.push_str("\"}")
+    assert draft_fields(std.bytes.Bytes.into_vec(move long), new_draft(1), true) is .Err(_)
+    assert draft_fields("{\"body\":\"short\"}", new_draft(1), true) is .Ok(_)
+    assert BODY_CAP + 3 * LINE_CAP + 4096 + 65536 < 1048576
+    let _ = none
+}

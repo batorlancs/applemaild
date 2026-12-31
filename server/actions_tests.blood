@@ -1,0 +1,144 @@
+namespace applemaild
+
+const G_TRASH: u32 = 2
+
+const WORK: u32 = 3
+
+const F_INBOX: u32 = 4
+
+const F_ARCHIVE: u32 = 5
+
+const F_TRASH: u32 = 6
+
+const BARE_INBOX: u32 = 8
+
+/// A plan in one line: `from how dest`, or `status code` when it is refused.
+fn plan_text(s: Snapshot, i: u64, action: str, mailbox: str) -> str {
+    match plan_action(s, i, action, mailbox) {
+        .Ok(p) => {
+            let dest = if p.dest == NONE { "-" } else { s.mailboxes[p.dest.to_u64()].path.clone() }
+            "${s.mailboxes[p.from.to_u64()].path} ${p.how} ${dest}"
+        },
+        .Err(r) => "${r.status} ${r.code}",
+    }
+}
+
+fn args_text(s: Snapshot, w: Work) -> str {
+    match action_args(s, w) {
+        .Ok(a) => {
+            let out = std.bytes.Bytes.new()
+            for k in 0..a.len() {
+                if k > 0 { out.push_byte(124) }
+                out.push_str(a[k])
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+        .Err(why) => "no: ${why}",
+    }
+}
+
+test "actions: marking a message asks for the mailbox it lives in" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let f = add_message(mut s, F_INBOX, [])
+    assert plan_text(s, g, "read", "") == "[Gmail]/All Mail read -"
+    assert plan_text(s, g, "unflag", "") == "[Gmail]/All Mail unflag -"
+    assert plan_text(s, f, "flag", "") == "Inbox flag -"
+    assert plan_text(s, f, "unread", "") == "Inbox unread -"
+}
+
+test "actions: trash is a move to Trash, and never anything else" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let f = add_message(mut s, F_INBOX, [])
+    let gone = add_message(mut s, G_TRASH, [])
+    let bare = add_message(mut s, BARE_INBOX, [])
+    assert plan_text(s, g, "trash", "") == "[Gmail]/All Mail move [Gmail]/Trash"
+    assert plan_text(s, f, "trash", "") == "Inbox move Deleted Items"
+    assert plan_text(s, gone, "trash", "") == "409 already_there"
+    assert plan_text(s, bare, "trash", "") == "404 no_destination"
+    // Every plan there is asks Mail for one of these five things. None of them destroys.
+    for action in ["read", "unread", "flag", "unflag", "move", "archive", "trash"] {
+        if plan_action(s, g, action, "4") is .Ok(p) {
+            assert p.how == "read" || p.how == "unread" || p.how == "flag" || p.how == "unflag" || p.how == "move"
+        }
+    }
+}
+
+test "actions: archive goes to the archive folder, and is refused where Mail cannot do it" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [WORK, G_INBOX])
+    let g_done = add_message(mut s, ALL, [WORK])
+    let f = add_message(mut s, F_INBOX, [])
+    let f_done = add_message(mut s, F_ARCHIVE, [])
+    let bare = add_message(mut s, BARE_INBOX, [])
+    // Gmail: Mail shows the message gone from the inbox and Gmail puts it back. Refused, not faked.
+    assert plan_text(s, g, "archive", "") == "409 not_possible"
+    assert plan_text(s, g_done, "archive", "") == "409 not_possible"
+    assert plan_text(s, f, "archive", "") == "Inbox move Archive"
+    assert plan_text(s, f_done, "archive", "") == "409 already_there"
+    assert plan_text(s, bare, "archive", "") == "404 no_destination"
+}
+
+test "actions: move stays in one account and says what is wrong" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let g_filed = add_message(mut s, ALL, [WORK])
+    let g_plain = add_message(mut s, ALL, [])
+    let g_gone = add_message(mut s, G_TRASH, [])
+    let f = add_message(mut s, F_INBOX, [])
+    let f_gone = add_message(mut s, F_TRASH, [])
+    // A mailbox is named by its id or by Mail's row number.
+    assert plan_text(s, g, "move", key_text(9004)) == "[Gmail]/All Mail move Work"
+    assert plan_text(s, g, "move", "4") == "[Gmail]/All Mail move Work"
+    // Gmail: the message is always taken from where it lives, All Mail, whatever its labels.
+    assert plan_text(s, g_filed, "move", "2") == "[Gmail]/All Mail move INBOX"
+    assert plan_text(s, g_plain, "move", "2") == "[Gmail]/All Mail move INBOX"
+    // Out of Gmail's Trash only to All Mail: straight into a mailbox does not last.
+    assert plan_text(s, g_gone, "move", "2") == "409 not_possible"
+    assert plan_text(s, g_gone, "move", "4") == "409 not_possible"
+    assert plan_text(s, g_gone, "move", "1") == "[Gmail]/Trash move [Gmail]/All Mail"
+    // Folders: a move is a move, out of Trash too.
+    assert plan_text(s, f, "move", "8") == "Inbox move Projects"
+    assert plan_text(s, f_gone, "move", "5") == "Deleted Items move Inbox"
+    assert plan_text(s, g, "move", "2") == "409 already_there"
+    assert plan_text(s, g, "move", "1") == "409 already_there"
+    assert plan_text(s, g_filed, "move", "4") == "409 already_there"
+    assert plan_text(s, f, "move", "5") == "409 already_there"
+    assert plan_text(s, g, "move", "8") == "400 cross_account"
+    assert plan_text(s, f, "move", "4") == "400 cross_account"
+    assert plan_text(s, g, "move", "") == "400 bad_request"
+    assert plan_text(s, g, "move", "77") == "404 not_found"
+    assert plan_text(s, g, "move", "nonsense") == "404 not_found"
+}
+
+test "actions: an action nobody knows is refused, delete among them" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    for action in ["delete", "destroy", "erase", "expunge", "send", "", "READ", "move "] {
+        assert plan_text(s, g, action, "4") == "400 bad_request"
+    }
+}
+
+test "actions: the row is looked up when the action runs, by the id that lasts" {
+    let s = two_accounts()
+    let g = add_message(mut s, ALL, [G_INBOX])
+    let w = Work { job: 1, kind: "action", draft: 0, message: s.key[g], action: "trash", mailbox: "" }
+    assert args_text(s, w) == "G|[Gmail]/All Mail|100|move|[Gmail]/Trash"
+    // Mail moved it and gave it a new row: the same work now names the new row, and a second
+    // trash has nothing left to do.
+    let later = two_accounts()
+    let _ = add_message(mut later, F_INBOX, [])
+    let moved = add_message(mut later, ALL, [G_INBOX])
+    later.key[moved] = s.key[g]
+    later.by_key.insert(s.key[g], moved.to_u32())
+    assert args_text(later, w) == "G|[Gmail]/All Mail|101|move|[Gmail]/Trash"
+    let read = Work { job: 2, kind: "action", draft: 0, message: s.key[g], action: "read", mailbox: "" }
+    assert args_text(later, read) == "G|[Gmail]/All Mail|101|read|"
+    let trashed = two_accounts()
+    let there = add_message(mut trashed, G_TRASH, [])
+    trashed.key[there] = s.key[g]
+    trashed.by_key.insert(s.key[g], there.to_u32())
+    assert args_text(trashed, w) == "no: this message is already in Trash"
+    assert args_text(two_accounts(), w) == "no: this message is not there any more"
+}

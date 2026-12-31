@@ -46,7 +46,7 @@ What we learned the hard way. Add a line when something costs you more than ten 
 - A capability a function needs must be on every caller up to the `layer` header
   (`needs { ... }`), or the check names the first function that lacks it.
 - `Process.run` waits for the child. To start something and not wait, run
-  `/bin/sh -c '"$@" >/dev/null 2>&1 &' sh prog args` (see `server/mailapp.blood`).
+  `/bin/sh -c '"$@" >/dev/null 2>&1 &' sh prog args` (see `lib/mailapp/ask.blood`).
 - A linear or big value built for a `Shared` can be changed first: build it in a `let`, call
   its methods, then `Shared.new_mutex(move it)`.
 - A workspace member is a real folder inside the workspace: `../x` and a symbolic link are

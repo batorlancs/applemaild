@@ -1,0 +1,143 @@
+namespace applemaild
+
+// The worker: takes the queued changes in order and asks Mail one at a time, outside any lock of
+// the server. The only code that needs `mailapp.Change`, so the only code that can change mail.
+
+/// What the script that sends is given for a draft, as Mail's index stands now; or why it cannot
+/// be sent any more. `files` are the paths of its files.
+pub fn send_args(s: Snapshot, d: Draft, files: Vec<str>) -> Result<Vec<str>, str> {
+    let gone = "the recipients of this draft cannot be read any more"
+    let .Some(to_addr) = recipients(d.to_addr) else { return .Err(gone) }
+    let .Some(cc) = recipients(d.cc) else { return .Err(gone) }
+    let .Some(bcc) = recipients(d.bcc) else { return .Err(gone) }
+    let how = if d.kind == "new" { "new" } else if d.kind == "forward" { "forward" } else { "reply" }
+    let args: Vec<str> = [d.sender.clone(), recipients_lines(to_addr), recipients_lines(cc), recipients_lines(bcc), d.subject.clone(), d.body.clone(), how.clone()]
+    if d.kind == "new" {
+        for _ in 0..3 { args.push("") }
+    } else {
+        let .Some(i) = find_message(s, d.about) else { return .Err("the message this draft answers or passes on is not in Mail any more") }
+        let from = s.mailboxes[s.mailbox[i].to_u64()]
+        args.push(s.accounts[from.account].id.clone())
+        args.push(from.path.clone())
+        args.push("${s.rowid[i]}")
+    }
+    let paths = std.bytes.Bytes.new()
+    for f in files {
+        paths.push_str(f)
+        paths.push_byte(10)
+    }
+    args.push(std.bytes.Bytes.into_str_lossy(move paths))
+    .Ok(args)
+}
+
+/// How often an action is tried again when Mail does not know the row, and how long between.
+/// Mail's index, and with it this server's picture, is up to a second behind a move.
+const TRIES: u64 = 8
+const TRY_AGAIN_MS: i64 = 500
+
+/// How a job ended, for the client that asks about it.
+struct Ended {
+    status: str
+    error: str
+}
+
+fn ended(status: str, error: str) -> Ended { Ended { status: status.clone(), error: error.clone() } }
+
+/// Runs one Mail change, outside any state lock.
+fn run_one(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, w: Work) -> Ended needs { mailapp.Change, sqlite3.Lib, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !cfg.control_mail { return ended("failed", "not a real mailbox") }
+    if w.kind == "send" { return send_one(cfg, state, w.draft) }
+    let tried: u64 = 0
+    while true {
+        let ready = std.sync.Shared.with_mutex(state, { mut st => action_args(st.snap, w) })
+        let args = match ready {
+            .Ok(a) => a,
+            .Err(why) => return ended("failed", why),
+        }
+        let said = mailapp.Change.change(args)
+        tried += 1
+        // Mail did not find the row: nothing was changed, so asking again is safe. Anything else,
+        // and above all no answer in time, is never asked twice.
+        if said.status != "failed" || !mailapp.no_such_row(said.number) || tried >= TRIES { return ended(said.status, said.error) }
+        std.tasks.sleep(std.time.millis(TRY_AGAIN_MS)) ?? ()
+    }
+    ended("failed", "")
+}
+
+/// The paths of a draft's files, or `None` when one is not there as it was added. Mail attaches
+/// a file it cannot read as nothing and says no word, so this is checked here, before Mail is asked.
+fn files_ready(data_dir: str, draft: i64) -> Option<Vec<str>> needs { sqlite3.Lib, std.sys.Fs } fails { sqlite3.Error } {
+    let paths: Vec<str> = []
+    for f in draft_files(data_dir, draft)? {
+        let path = draft_file_path(data_dir, draft, f.id, f.name)
+        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return .None }
+        if size != f.size.to_u64() { return .None }
+        paths.push(path)
+    }
+    Option.Some(paths)
+}
+
+const NOT_WAITING: str = "this draft is not waiting to be sent; nothing was sent"
+
+/// Sends one draft that is `sending`, and nothing else: whatever put this work in the queue, a
+/// draft goes to Mail only from that state. Asked again only while Mail does not know the row of
+/// the message it answers, which the script finds out before it makes anything: Mail's index is
+/// up to a second behind a move. Anything else, and above all no answer in time, is never asked
+/// twice.
+fn ask_to_send(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, draft: i64) -> Ended needs { mailapp.Change, sqlite3.Lib, std.sys.Fs, std.tasks.Tasks } fails { sqlite3.Error } {
+    let .Some(d) = draft_get(cfg.data_dir, draft)? else { return ended("failed", "the draft is not there any more") }
+    if d.state != "sending" { return ended("failed", NOT_WAITING) }
+    let tried: u64 = 0
+    while true {
+        let .Some(files) = files_ready(cfg.data_dir, draft)? else { return ended("failed", "a file of this draft is not there any more; nothing was sent") }
+        let ready = std.sync.Shared.with_mutex(state, { mut st => send_args(st.snap, d, files) })
+        let args = match ready {
+            .Ok(a) => a,
+            .Err(why) => return ended("failed", why),
+        }
+        let said = mailapp.Change.send(args)
+        tried += 1
+        if said.status != "failed" || said.number != mailapp.ANSWERED_GONE || tried >= TRIES { return ended(said.status, said.error) }
+        std.tasks.sleep(std.time.millis(TRY_AGAIN_MS)) ?? ()
+    }
+    ended("failed", "")
+}
+
+fn send_one(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, draft: i64) -> Ended needs { mailapp.Change, sqlite3.Lib, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let end = try { ask_to_send(cfg, state, draft)? } catch { sqlite3.Error { .. } => ended("failed", "applemaild's own store could not be read; nothing was sent") }
+    if end.error == NOT_WAITING { return end }
+    let state_now = if end.status == "done" { "sent" } else if end.status == "unknown" { "unknown" } else { "failed" }
+    let noted = try { draft_finish_send(cfg.data_dir, draft, state_now, end.error, std.time.wall_ns() / 1000000000)? } catch { sqlite3.Error { .. } => false }
+    // The draft then stays `sending`, which can be sent by nobody, until the next start calls it
+    // `unknown`. The job is the only place that knows better.
+    if !noted { end.error = "${end.error} (applemaild could not note this on the draft)".trim().clone() }
+    // What went out is with Mail now; the rows stay as the record of it.
+    if end.status == "done" { let _ = drop_draft_files(cfg.data_dir, draft) }
+    end
+}
+
+/// How a draft stands after its send, for the listeners; nothing when the store cannot say.
+fn after_send(data_dir: str, draft: i64) -> Option<Draft> needs { sqlite3.Lib, std.sys.Fs } {
+    try { draft_get(data_dir, draft)? } catch { sqlite3.Error { .. } => .None }
+}
+
+/// The worker: one Mail change at a time, so Mail is never asked two things at once.
+pub fn run_writes(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>) needs { mailapp.Change, sqlite3.Lib, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while true {
+        if std.sync.Shared.with_mutex(state, { mut st => st.writes.stop }) { return }
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+        let found: Option<Work> = std.sync.Shared.with_mutex(state, { mut st => take_next(mut st.writes) })
+        let .Some(w) = found else { continue }
+        do_work(cfg, state, w)
+    }
+}
+
+/// One piece of work from asking Mail to telling the listeners.
+fn do_work(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, w: Work) needs { mailapp.Change, sqlite3.Lib, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let end = run_one(cfg, state, w)
+    let sent: Option<Draft> = if w.kind == "send" { after_send(cfg.data_dir, w.draft) } else { .None }
+    std.sync.Shared.with_mutex(state, { mut st =>
+        set_job(mut st.writes, w.job, end.status, end.error)
+        if sent is .Some(d) { tell_draft(mut st.writes, d.id, d.revision, d.state) }
+    })
+}

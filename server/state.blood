@@ -32,6 +32,7 @@ pub struct Change {
 }
 
 /// A new message whose text Mail had not (all) written yet when it appeared in the index.
+@derive(Copy)
 pub struct Awaited {
     key: u64
     /// 0 no file, 1 a partial one.
@@ -63,6 +64,7 @@ pub struct Sync {
 }
 
 /// When Mail was last asked for something unprompted.
+@derive(Copy)
 pub struct MailAsked {
     /// To check for new mail; and the last check made whether or not the screen was locked.
     checked_ns: u64
@@ -78,6 +80,7 @@ pub struct Waiting {
 }
 
 /// applemaild's own store, as the server sees it.
+@derive(Copy)
 pub struct StoreSeen {
     /// Open for reading; `raw` is 0 until the indexer has made it.
     db: sqlite3.Db
@@ -120,7 +123,7 @@ pub struct State {
     find: FindSeen
     /// The accounts whose new mail Google tells of (`server/google.blood`).
     google: Vec<GoogleSeen>
-    /// Jobs for Mail changes, drafts and sending (`server/writes.blood`).
+    /// Jobs for Mail changes, drafts and sending (`server/jobs.blood`).
     writes: WriteState
 }
 
@@ -296,17 +299,17 @@ pub fn State.follow_files(mut st: State, now_ns: u64) -> bool needs { std.sys.Fs
 
 /// What the server asks of Mail by itself, when it may: to check for new mail every so often,
 /// and with `--keep-mail-running` to start without a window when it is not running.
-pub fn State.keep_fresh(mut st: State, now_ns: u64) needs { std.sys.Process } {
+pub fn State.keep_fresh(mut st: State, now_ns: u64) needs { mailapp.Ask } {
     if !st.cfg.control_mail { return }
     if st.cfg.keep_mail && now_ns - st.asked.looked_ns > 30000000000 {
         st.asked.looked_ns = now_ns
-        if !mail_is_running() { let _ = start_mail_hidden() }
+        if !mailapp.Ask.mail_is_running() { let _ = mailapp.Ask.start_mail_hidden() }
     }
     if st.cfg.check_every_s > 0 && now_ns - st.asked.checked_ns >= st.cfg.check_every_s * 1000000000 {
         st.asked.checked_ns = now_ns
         let even_locked = now_ns - st.asked.checked_locked_ns >= st.cfg.check_locked_s * 1000000000
         if even_locked { st.asked.checked_locked_ns = now_ns }
-        let _ = check_for_new_mail(even_locked)
+        let _ = mailapp.Ask.check_for_new_mail(even_locked)
     }
 }
 
@@ -368,4 +371,9 @@ pub fn State.follow_find(mut st: State, mut b: Bench, now_ns: u64) -> bool {
     }
     if fresh is .Some(x) { st.find.index = x; st.find.builds += 1; st.find.error = ""; return true }
     false
+}
+
+/// Starts the indexer beside the server, on the mail and the folder this server uses.
+pub fn start_indexer(cfg: Config) -> bool needs { mailapp.Ask } {
+    mailapp.Ask.start_indexer(cfg.program, cfg.mail_root, cfg.accounts_db, cfg.data_dir)
 }

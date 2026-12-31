@@ -38,7 +38,7 @@ the mails that came this way, `checks` how often Mail was told today.
 ## What it can and cannot do
 
 - The permission is `gmail.metadata`: labels and headers (subject, sender). Google gives no text
-  and no attachment for it, and accepts no change. `tests/guard.sh` fails on any other.
+  and no attachment for it, and accepts no change. `tests/guard.py` fails on any other.
 - What Google gave is in `google/<address>` in applemaild's own folder, readable only by the user.
 - It asks only googleapis.com, and nothing leaves the Mac but the question.
 

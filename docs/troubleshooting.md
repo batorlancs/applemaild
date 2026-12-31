@@ -1,7 +1,7 @@
 # When something is wrong
 
 Start here when sending, actions or Mail itself misbehave. First run the check, then find the
-symptom below. The measurements behind every line are in `docs/findings.md`.
+symptom below. The measurements behind every line are in `docs/findings/sending.md`.
 
 ```
 just doctor        looks at the server, Mail, its stuck threads and the feature flag
@@ -25,7 +25,7 @@ fine, `note` lines explain a limit that is in force, `WRONG` lines need somethin
 | `just doctor` shows stuck compose threads growing by one per send | The lost thread: the feature flag is not off, or the Mac was not restarted since it was set, or the flag file is readable by root only | "The lost thread" below |
 | A window of Mail flashes on screen at every send | Mail's own window has been opened since Mail started. `just doctor` says "Mail is not hidden" | The owner quits Mail and lets applemaild start it (`--keep-mail-running`), and does not open Mail's window. See "The window" |
 | A job ends `failed` with "Mail is not running" | It is not running | Open Mail, or start applemaild with `--keep-mail-running` |
-| The text of a sent mail has `> ` before every line in its plain part | The text went to Mail as `content`, which Mail sends as a quotation | It must go as the one-time signature (`SEND_MAIL` in `server/mailapp.blood`); `just guard` fails when it does not |
+| The text of a sent mail has `> ` before every line in its plain part | The text went to Mail as `content`, which Mail sends as a quotation | It must go as the one-time signature (`SEND_MAIL` in `lib/mailapp/change.blood`); `just guard` fails when it does not |
 | A signature called "applemaild: the text of one mail" is in Mail's settings | A send was cut off between making and deleting it | Harmless: the next send deletes it, or delete it by hand |
 | A mail just sent shows under one id, then two, then another one | Gmail files a sent mail twice for a moment | Take the id only when the list has stopped changing (15 s) |
 | A copy of a sent mail is left in Mail's Drafts | A new message was made without a window (`visible:false`) | The script must make new messages with `visible:true`; `just guard` holds the script to its three allowed forms |

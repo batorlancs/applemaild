@@ -7,7 +7,7 @@ namespace applemaild
 // one account. The mail itself still comes from Mail.
 //
 // The permission asked for is `gmail.metadata`: labels and headers. With it Google hands out no
-// text and no attachment, and accepts no change. `tests/guard.sh` checks that it stays that one.
+// text and no attachment, and accepts no change. `tests/guard.py` checks that it stays that one.
 
 const SCOPE: str = "https://www.googleapis.com/auth/gmail.metadata"
 const ASK_PAGE: str = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -133,8 +133,8 @@ pub fn google_client(at: GoogleAt) -> http.ClientReactorConfig {
     http.ClientReactorConfig { allow_http: at.fake, allow_private_ips: at.fake }
 }
 
-fn asked(move req: http.ClientRequest, access: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
-    let req = (move req).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 8000, total_ms: 10000, idle_ms: 8000 }).with_max_response_bytes(1048576)
+fn asked(move plain: http.ClientRequest, access: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let req = (move plain).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 8000, total_ms: 10000, idle_ms: 8000 }).with_max_response_bytes(1048576)
     if access.len() > 0 { req = (move req).with_header("Authorization", "Bearer ${access}")? }
     http.Client.execute(req)?
 }
@@ -153,7 +153,9 @@ fn allowed_accounts(data_dir: str) -> Vec<Allowed> needs { std.sys.Fs } {
     for name in names {
         if !name.name.contains("@") { continue }
         let text = std.sys.Fs.read_text("${dir}/${name.name}") ?? ""
-        try { out.push(std.json.decode<Allowed>(text)?) } catch { std.json.Bad { .. } => {} }
+        // A file that is not one of ours is no account; `applemaild google list` shows what is.
+        let who: Option<Allowed> = try { Option.Some(std.json.decode<Allowed>(text)?) } catch { std.json.Bad { .. } => .None }
+        if who is .Some(a) { out.push(a) }
     }
     out
 }
@@ -173,7 +175,7 @@ pub fn State.has_message(st: State, address: str, message_id: str) -> bool {
 /// Asks Google once what is new in one account.
 fn Watched.ask(mut w: Watched, at: GoogleAt, now: u64) needs { http.Client, std.sys.Clock } {
     let status = try { w.ask_google(at, now)? } catch {
-        _ => 0u16,
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => 0u16,
     }
     if status == 200 { w.failed = 0; w.state = "ok"; return }
     w.failed = std.num.min(w.failed + 1, 6)
@@ -231,7 +233,7 @@ fn Watched.ask_google(mut w: Watched, at: GoogleAt, now: u64) -> u16 needs { htt
 
 /// Tells Mail to check the account when a mail is due, and again when it did not come. Returns
 /// how many expected mails have arrived.
-fn Watched.fetch(mut w: Watched, control: bool, now: u64, state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 needs { std.sys.Process } {
+fn Watched.fetch(mut w: Watched, control: bool, now: u64, state: std.sync.Shared<std.sync.Mutex<State>>) -> u64 needs { mailapp.Ask } {
     if w.expected.len() == 0 { return 0 }
     let here: u64 = 0
     let left: Vec<Expected> = []
@@ -255,14 +257,14 @@ fn Watched.fetch(mut w: Watched, control: bool, now: u64, state: std.sync.Shared
             w.checks += 1
             // The others would be checked a moment later for the same thing.
             for e in mut w.expected { if e.look_ns < now + AGAIN_NS { e.look_ns = now + AGAIN_NS; e.checks += 1 } }
-            if control { let _ = check_account(w.who.address) }
+            if control { let _ = mailapp.Ask.check_account(w.who.address) }
         }
     }
     here
 }
 
 /// Runs beside the server for as long as it does.
-pub fn follow_google(cfg: Config, at: GoogleAt, state: std.sync.Shared<std.sync.Mutex<State>>, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn follow_google(cfg: Config, at: GoogleAt, state: std.sync.Shared<std.sync.Mutex<State>>, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { http.Client, std.sys.Fs, mailapp.Ask, std.sys.Clock, std.tasks.Tasks } {
     let all: Vec<Watched> = []
     let arrived: Vec<u64> = []
     let read_ns: u64 = 0
@@ -278,21 +280,19 @@ pub fn follow_google(cfg: Config, at: GoogleAt, state: std.sync.Shared<std.sync.
             let old: Vec<Watched> = []
             std.mem.swap(mut old, mut all)
             for who in allowed_accounts(cfg.data_dir) {
-                let kept = false
-                for k in 0..old.len() {
+                let kept = for k in 0..old.len() {
                     if old[k].who.address == who.address && old[k].who.refresh_token == who.refresh_token {
                         next.push(old[k].clone())
                         counts.push(arrived[k])
-                        kept = true
-                        break
+                        break true
                     }
-                }
+                } else { false }
                 if !kept { next.push(watched(who)); counts.push(0) }
             }
             all = next
             arrived = counts
         }
-        if all.len() > 0 && !at.fake && (lock_ns == 0 || now - lock_ns > 10000000000) { lock_ns = now; locked = screen_is_locked() }
+        if all.len() > 0 && !at.fake && (lock_ns == 0 || now - lock_ns > 10000000000) { lock_ns = now; locked = mailapp.Ask.screen_is_locked() }
         for k in 0..all.len() {
             if now >= all[k].next_ns {
                 all[k].next_ns = now + if locked { ASK_LOCKED_NS } else { ASK_NS }

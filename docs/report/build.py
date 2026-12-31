@@ -12,7 +12,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 result = json.load(open(sys.argv[1]))
 unit_tests = sys.argv[sys.argv.index("--unit-tests") + 1] if "--unit-tests" in sys.argv else "157"
 
-# Measured outside the harness; see docs/findings.md and docs/testing.md.
+# Measured outside the harness; see docs/findings/ and docs/testing.md.
 INDEX_SECONDS = 14
 CHANGE_SEEN_S = 0.3
 E2E_CHECKS = "7,869"
