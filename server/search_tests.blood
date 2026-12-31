@@ -42,6 +42,8 @@ test "a day is read as its first second, and seconds as they are" {
     assert moment("since=1970-01-01", "since", 5) == 0
     assert moment("since=1798502400", "since", 0) == 1798502400
     assert moment("since=2026-13-01", "since", 7) == 7
+    assert moment("since=2026-02-29", "since", 7) == 7
+    assert moment("since=2026-04-31", "since", 7) == 7
     assert moment("since=soon", "since", 7) == 7
     assert moment("x=1", "since", 7) == 7
 }
@@ -53,6 +55,37 @@ test "a switch in the query is on unless it says 0 or false" {
     assert !is_on("unread=0", "unread")
     assert !is_on("unread=false", "unread")
     assert !is_on("flagged=1", "unread")
+}
+
+test "a query is taken whole, or what is wrong with it is said by name" {
+    let list = route_takes(MESSAGES)
+    assert wrong_query(MESSAGES, "", list) == ""
+    assert wrong_query(MESSAGES, "unread=1&&since=2026-12-29&limit=500&before=1798502400.12&", list) == ""
+    assert wrong_query(SEARCH, "q=a&in=best&before=20", list) == ""
+    assert wrong_query(MESSAGES, "before=20", list).starts_with("'before' must be")
+    assert wrong_query(MESSAGES, "unread", list).starts_with("'unread' must be")
+    assert wrong_query(MESSAGES, "role=inbox&role=sent", list) == "'role' is given twice"
+    assert wrong_query(DRAFT_EDIT, "revision=2", route_takes(DRAFT_EDIT)) == "'revision' is not taken here; this takes: rev"
+    assert wrong_query(HEALTH, "x=1", route_takes(HEALTH)).starts_with("'x' is not taken here")
+    // A revision that is none is answered with `reset`, so the changes take any.
+    assert wrong_query(CHANGES, "since=abc", route_takes(CHANGES)) == ""
+}
+
+test "every argument in a tool's schema is taken, and no other" {
+    for tool in ["mail_search", "mail_list", "mail_read", "mail_conversation", "mail_file", "mail_draft", "mail_draft_delete", "mail_job", "mail_send_draft"] {
+        let all = "${TOOLS_READ}${TOOLS_ACTIONS}${TOOL_SEND}"
+        let start = all.find("{\"name\":\"${tool}\",") ?? all.len()
+        let schema = try { std.json.Cursor.new(all[start..all.len()]).field("inputSchema")?.field("properties")? } catch { std.json.Bad { .. } => { assert false; return } }
+        let names: Vec<str> = []
+        let it = schema
+        while true {
+            let .Some(f) = it.next_field()? else { break }
+            names.push(std.text.from_utf8_lossy(f.key_raw))
+        }
+        let takes = tool_takes(tool)
+        assert names.len() == takes.len()
+        for n in names { assert is_one_of(n, takes) }
+    }
 }
 
 test "tool arguments become the query a REST client would send" {

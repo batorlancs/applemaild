@@ -133,6 +133,35 @@ try:
     c.eq("draft delete", request(actions_tok, f"/v1/drafts/{did}", "DELETE")[0], 200)
     c.eq("draft gone", request(actions_tok, f"/v1/drafts/{did}")[0], 404)
     c.eq("draft delete twice", request(actions_tok, f"/v1/drafts/{did}", "DELETE")[0], 404)
+    # What a request holds and the server does not take is refused by name, and changes nothing. A
+    # recipient that is dropped without a word means a mail to the wrong people.
+    strict = {"to": "keep@example.com", "cc": "also@example.com", "subject": "Strict"}
+    st, d = request(actions_tok, "/v1/drafts", "POST", strict); sid = d["id"]
+    before = len(get(actions_tok, "/v1/drafts")["drafts"])
+    for field, value in (("to", ["new@example.com"]), ("cc", ["new@example.com"]), ("bcc", {"a": 1}), ("from", 5), ("subject", True), ("body", ["text"]), ("cc", None), ("too", "new@example.com"), ("To", "new@example.com"), ("files", [])):
+        for what, path, method in (("edit", f"/v1/drafts/{sid}", "PATCH"), ("create", "/v1/drafts", "POST")):
+            st, d = request(actions_tok, path, method, {field: value})
+            c.ok(f"draft {what}: {field}={value!r} is refused by name", st == 400 and f"'{field}'" in d["error"]["message"], f"{st} {d}")
+        st, d = call_tool(actions_tok, "mail_draft_edit", {"id": str(sid), field: value})
+        c.ok(f"MCP draft edit: {field}={value!r} is refused", d.get("result", {}).get("isError") is True, str(d))
+    c.eq("draft: a field given twice is refused", send_bytes(actions_tok, f"/v1/drafts/{sid}", b'{"to":"a@example.com","to":"b@example.com"}', "PATCH")[0], 400)
+    after = get(actions_tok, f"/v1/drafts/{sid}")
+    c.eq("a refused edit changes nothing", (after["to"], after["cc"], after["subject"], after["revision"]), (*strict.values(), 1))
+    c.eq("a refused draft is not made", len(get(actions_tok, "/v1/drafts")["drafts"]), before)
+    for bad in ({"id": 5, "action": "read"}, {"id": "5", "action": ["read"]}, {"id": "5", "action": "read", "mailbox": 1}, {"id": "5", "action": "read", "folder": "x"}):
+        c.eq(f"an action with {bad} is refused", code(request(actions_tok, "/v1/actions", "POST", bad)), (400, "bad_request"))
+    st, d = call_tool(read_tok, "mail_list", {"role": ["inbox"]})
+    c.ok("MCP: a filter that is a list is refused, not left out", d.get("result", {}).get("isError") is True, str(d)[:200])
+    # A misspelled `rev` would skip the check that nobody changed the draft meanwhile.
+    for q, name in (("revision=1", "revision"), ("rev=", "rev"), ("rev=one", "rev"), ("rev=1&rev=2", "rev")):
+        st, d = request(actions_tok, f"/v1/drafts/{sid}?{q}", "PATCH", {"subject": "No"})
+        c.ok(f"draft edit: ?{q} is refused by name", st == 400 and f"'{name}'" in d["error"]["message"], f"{st} {d}")
+        c.eq(f"draft file: ?{q} is refused", send_bytes(actions_tok, f"/v1/drafts/{sid}/files?name=a.txt&{q}", b"x")[0], 400)
+    c.eq("draft delete: takes no rev, and says so", request(actions_tok, f"/v1/drafts/{sid}?rev=9", "DELETE")[0], 400)
+    c.eq("draft send: a misspelled confirm is refused", request(send_tok, f"/v1/drafts/{sid}/send?confirm=1&confrim=1", "POST", {})[0], 400)
+    st, d = call_tool(actions_tok, "mail_draft_delete", {"id": str(sid), "rev": 9})
+    c.ok("MCP draft delete: an argument it does not take is refused", d.get("result", {}).get("isError") is True, str(d))
+    c.eq("none of these changed the draft", get(actions_tok, f"/v1/drafts/{sid}"), after)
     c.eq("draft edit of none", request(actions_tok, "/v1/drafts/99999", "PATCH", {"subject": "x"})[0], 404)
     c.eq("draft with a name that is no number", request(actions_tok, "/v1/drafts/abc")[0], 404)
 
@@ -284,6 +313,8 @@ try:
         st, d = request(actions_tok, "/v1/drafts", "POST", {"kind": "reply", "message": str(answered["rowid"]), "body": "Short.", "quote": False, "to": "x@example.com", "subject": "Mine"})
         c.eq("reply: what is given is kept, and no quote when not wanted", (d["body"], d["to"], d["subject"], d["message"]), ("Short.", "x@example.com", "Mine", answered["id"]))
         request(actions_tok, f"/v1/drafts/{d['id']}", "DELETE")
+        for bad in ({"cc": ["b@example.com"]}, {"quote": "no"}, {"quote": None}):
+            c.eq(f"a reply to all with {bad} is refused, not filled in", request(actions_tok, "/v1/drafts", "POST", {"kind": "reply_all", "message": answered["id"], **bad})[0], 400)
         st, d = request(actions_tok, "/v1/drafts", "POST", {"kind": "reply_all", "message": answered["id"]})
         others = {x.lower() for x in people(answered, "to") + people(answered, "cc") if plain(x)} - {own.lower(), answered["from"]["address"].lower()}
         got = {x.strip().split("<")[-1].rstrip(">").lower() for x in d["cc"].split(",") if x.strip()}

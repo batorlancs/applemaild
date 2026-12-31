@@ -1,0 +1,48 @@
+namespace applemaild
+
+// The JSON body of a request that changes something. It is checked whole before any of it is used:
+// a field that is misspelled or of the wrong type is an answer of 400 that names it, never a field
+// that "was not given". A recipient dropped without a word is a mail to the wrong people.
+
+/// What is wrong with a body, or "" when it is an object that holds nothing but fields of
+/// `texts` as text and of `flags` as true or false, each at most once. `null` is refused too: it
+/// could mean "empty this" as well as "leave this".
+fn wrong_body(body: [u8], texts: [str], flags: [str]) -> str {
+    try { first_wrong(std.json.Cursor.new(body), texts, flags)? } catch { std.json.Bad { .. } => "body must be a JSON object" }
+}
+
+fn first_wrong(c: std.json.Cursor, texts: [str], flags: [str]) -> str fails { std.json.Bad } {
+    if c.kind()? != .Object { return "body must be a JSON object" }
+    let seen: Vec<str> = []
+    let it = c
+    while true {
+        let .Some(f) = it.next_field()? else { break }
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let kind = f.value.kind()?
+        let shown = name[0..name.floor_char_boundary(std.num.min(name.len(), 40))]
+        if is_one_of(name, seen) { return "'${shown}' is given twice" }
+        if is_one_of(name, texts) {
+            if kind == .Array && is_one_of(name, ["to", "cc", "bcc"]) { return "'${shown}' must be text, not a list: recipients separated by commas" }
+            if kind != .Str { return "'${shown}' must be text" }
+        } else if is_one_of(name, flags) {
+            if kind != .Bool { return "'${shown}' must be true or false" }
+        } else {
+            let takes = ""
+            for x in texts { takes = "${takes} ${x}" }
+            for x in flags { takes = "${takes} ${x}" }
+            return "'${shown}' is not a field this takes; it takes:${takes}"
+        }
+        seen.push(name)
+    }
+    ""
+}
+
+fn is_one_of(name: str, list: [str]) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+/// A text of a body that `wrong_body` found nothing wrong with: `None` is "not given" and nothing else.
+fn opt_text(c: std.json.Cursor, k: str) -> Option<str> {
+    try { c.opt_str(k)? } catch { std.json.Bad { .. } => .None }
+}

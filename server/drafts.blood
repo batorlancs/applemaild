@@ -12,10 +12,6 @@ pub const FILES_CAP: u64 = 26214400
 /// 1 MiB for all arguments of one command together.
 pub const BODY_CAP: u64 = 524288
 
-fn opt_text(c: std.json.Cursor, k: str) -> Option<str> {
-    try { c.opt_str(k)? } catch { std.json.Bad { .. } => .None }
-}
-
 fn put_draft(mut o: std.bytes.Bytes, d: Draft, files: Vec<DraftFile>) {
     let nothing: Vec<str> = []
     put_draft_with(mut o, d, files, nothing)
@@ -73,9 +69,9 @@ pub fn new_draft(now_s: i64) -> Draft {
 /// when it is made, and are refused afterwards (`made` is false for a draft that exists).
 fn draft_fields(body: [u8], base: Draft, made: bool) -> Result<Draft, str> {
     let d = same_draft(base)
+    let wrong = wrong_body(body, ["kind", "message", "from", "to", "cc", "bcc", "subject", "body"], ["quote"])
+    if wrong.len() > 0 { return .Err(wrong) }
     let c = std.json.Cursor.new(body)
-    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .Err("bad JSON") }
-    if kind != .Object { return .Err("body must be a JSON object") }
     if opt_text(c, "from") is .Some(v) { d.sender = v }
     if opt_text(c, "to") is .Some(v) { d.to_addr = v }
     if opt_text(c, "cc") is .Some(v) { d.cc = v }

@@ -56,27 +56,35 @@ fn percent_encode(mut out: std.bytes.Bytes, v: [u8]) {
     }
 }
 
-/// A tool's arguments as the query string of the REST request that does the same.
-fn arguments_as_query(args: std.json.Cursor, mut q: std.bytes.Bytes) fails { std.json.Bad } {
+/// A tool's arguments as the query string of the REST request that does the same. Gives the name
+/// of the first one that is a list or an object, which no query takes, or "".
+fn arguments_as_query(args: std.json.Cursor, mut q: std.bytes.Bytes) -> str fails { std.json.Bad } {
     let it = args
+    let wrong = ""
     while true {
         let .Some(f) = it.next_field()? else { break }
         let kind = f.value.kind()?
-        if kind == .Null || kind == .Array || kind == .Object { continue }
+        if kind == .Null { continue }
+        if kind == .Array || kind == .Object {
+            if wrong.len() == 0 { wrong = std.text.from_utf8_lossy(f.key_raw) }
+            continue
+        }
         if q.len() > 0 { q.push_byte('&') }
         percent_encode(mut q, f.key_raw)
         q.push_byte('=')
         if kind == .Str { percent_encode(mut q, f.value.as_str()?) } else { percent_encode(mut q, f.value.raw()?) }
     }
+    wrong
 }
 
-/// A tool's arguments as the JSON object a write route takes.
-fn arguments_as_json(args: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+/// A tool's arguments as the JSON object a write route takes, without `leave`, which is in its path.
+fn arguments_as_json(args: std.json.Cursor, leave: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
     let it = args
     out.push_byte('{')
     let first = true
     while true {
         let .Some(f) = it.next_field()? else { break }
+        if leave.len() > 0 && std.text.from_utf8_lossy(f.key_raw) == leave { continue }
         if !first { out.push_byte(',') }
         first = false
         std.json.push_str_bytes(mut out, f.key_raw)
@@ -90,6 +98,24 @@ fn text_item(mut o: std.bytes.Bytes, text: [u8]) {
     o.push_str("{\"type\":\"text\",\"text\":")
     std.json.push_str_bytes(mut o, text)
     o.push_str("},")
+}
+
+/// The tools whose arguments are the JSON body of a route, which checks them itself.
+fn takes_body(tool: str) -> bool { tool == "mail_action" || tool == "mail_draft_new" || tool == "mail_draft_edit" }
+
+/// The result of a call that was refused for what it was given.
+fn put_refused(mut o: std.bytes.Bytes, why: str) {
+    o.push_str("\"result\":{\"content\":[")
+    text_item(mut o, why)
+    close(mut o, ']')
+    j_bool(mut o, "isError", true)
+    close(mut o, '}')
+}
+
+/// Whether there is such a tool for a token of this level.
+fn is_tool(st: State, name: str, level: u8) -> bool {
+    let has = "{\"name\":\"${name}\","
+    TOOLS_READ.contains(has) || (level >= 1 && TOOLS_ACTIONS.contains(has)) || (st.cfg.allow_mcp_send && level >= 2 && TOOL_SEND.contains(has))
 }
 
 fn call(mut st: State, name: str, q: std.bytes.Bytes, raw: [u8], level: u8, mut o: std.bytes.Bytes) -> bool needs { std.sys.Fs, sqlite3.Lib, mailapp.Ask, std.sys.Clock } {
@@ -110,6 +136,11 @@ fn call(mut st: State, name: str, q: std.bytes.Bytes, raw: [u8], level: u8, mut 
     let ask = std.bytes.Bytes.new()
     ask.push_bytes(q.view_of())
     let write_id = id.clone()
+    if route == 999 && level == 0 { return false }
+    if !takes_body(name) && is_tool(st, name, level) {
+        let wrong = wrong_query(route, q.view_of(), tool_takes(name))
+        if wrong.len() > 0 { put_refused(mut o, wrong); return true }
+    }
     if route != 999 {
         ask.push_str(always)
         if name_of.len() > 0 && query_value(q.view_of(), name_of) is .None { ask.push_str("&${name_of}=${value}") }
@@ -130,13 +161,12 @@ fn call(mut st: State, name: str, q: std.bytes.Bytes, raw: [u8], level: u8, mut 
         return true
     }
     // The write tools share the REST routes and their JSON bodies.
-    if level == 0 { return false }
     let c = std.json.Cursor.new(raw)
     let r = std.bytes.Bytes.new()
     let status: u16 = 999
-    if name == "mail_action" || name == "mail_draft_new" || name == "mail_draft_edit" {
+    if takes_body(name) {
         let args = try { c.field("params")?.field("arguments")? } catch { std.json.Bad { .. } => return false }
-        let built = try { arguments_as_json(args, mut body)?; true } catch { std.json.Bad { .. } => false }
+        let built = try { arguments_as_json(args, if name == "mail_draft_edit" { "id" } else { "" }, mut body)?; true } catch { std.json.Bad { .. } => false }
         if !built { return false }
         if name == "mail_action" { status = answer_write(mut st, ACTIONS, "", "", "", body.view_of(), "", mut r) }
         else if name == "mail_draft_new" { status = answer_write(mut st, DRAFT_CREATE, "", "", "", body.view_of(), "", mut r) }
@@ -207,12 +237,15 @@ pub fn mcp(mut st: State, body: [u8], level: u8, mut o: std.bytes.Bytes) -> Repl
         o.push_str("]},")
     } else if method == "tools/call" {
         let q = std.bytes.Bytes.new()
+        let wrong = ""
         let name: Option<str> = try {
             let params = c.field("params")?
-            if params.opt_field("arguments")? is .Some(args) { arguments_as_query(args, mut q)? }
+            if params.opt_field("arguments")? is .Some(args) { wrong = arguments_as_query(args, mut q)? }
             Option.Some(params.field("name")?.as_str()?)
         } catch { std.json.Bad { .. } => .None }
-        if !call(mut st, name ?? "", q, body, level, mut o) {
+        if wrong.len() > 0 && !takes_body(name ?? "") {
+            put_refused(mut o, "'${wrong}' must be one value, not a list or an object")
+        } else if !call(mut st, name ?? "", q, body, level, mut o) {
             rpc_error(mut o, id, -32602, "no such tool")
             return json(200)
         }

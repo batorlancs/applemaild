@@ -24,7 +24,7 @@ test "drafts: a draft takes the fields it is given and keeps the rest" {
     assert d.to_addr == "a@example.com, b@example.com"
     assert d.subject == "Hi"
     assert d.body == "one\ntwo"
-    let next = fields("{\"subject\":\"Other\",\"unknown\":1}", d)
+    let next = fields("{\"subject\":\"Other\"}", d)
     assert next.subject == "Other"
     assert next.to_addr == "a@example.com, b@example.com" && next.sender == "me@example.com" && next.body == "one\ntwo"
     let cleared = fields("{\"cc\":\"\",\"to\":\"\"}", next)
@@ -88,4 +88,15 @@ test "drafts: the text of a draft fits in what one command can be given" {
     assert draft_fields("{\"body\":\"short\"}", new_draft(1), true) is .Ok(_)
     assert BODY_CAP + 3 * LINE_CAP + 4096 + 65536 < 1048576
     let _ = none
+}
+
+test "drafts: a field that cannot be used is named, and never taken for one that was not given" {
+    let d = blank_draft()
+    assert fields_error("{\"to\":[\"a@example.com\"]}", d).starts_with("'to' must be text, not a list")
+    assert fields_error("{\"cc\":null}", d).starts_with("'cc' must be text")
+    assert fields_error("{\"To\":\"a@example.com\"}", d).starts_with("'To' is not a field")
+    assert fields_error("{\"quote\":\"no\"}", d) == "'quote' must be true or false"
+    assert fields_error("{\"to\":\"a@example.com\",\"to\":\"b@example.com\"}", d) == "'to' is given twice"
+    assert fields_error("[]", d) == "body must be a JSON object"
+    assert fields_error("{\"to\":\"a@example.com\"", d) == "body must be a JSON object"
 }

@@ -98,6 +98,15 @@ from what it last had and tries again by itself. `errors[]` holds `what` and SQL
 `loaded` is when Mail's index was last loaded (Unix seconds). It is loaded only when Mail changed
 something, so an old time alone is no fault.
 
+## Query strings
+
+**A query string is taken whole or refused**, on every route. A name the route does not take, one
+given twice, or a value that makes no sense (`unread=maybe`, `since=2026-02-30`, `limit=501`) is
+**400** `bad_request` with a message that names it; it is never left out. Switches are `1`, `0`,
+`true` or `false`. An id that names nothing is **404**. The one value that is not refused is a
+`since` of `/v1/changes` and `/v1/events` that is no revision: the answer is `reset: true`. The
+MCP tools hold to the same for their arguments.
+
 ## Filters (`messages`, `conversations`, `search`)
 
 `account=<id>` · `mailbox=<id or rowid>` · `role=inbox|sent|drafts|archive|all|trash|junk|outbox|flagged|important|other`
@@ -216,6 +225,11 @@ was opened with that token goes on until it is closed or the server starts again
 
 ## Actions, drafts, jobs and sending
 
+**A body is taken whole or refused.** A field that is misspelled, given twice, `null` or of the wrong
+type is **400** `bad_request`, the message names it, and nothing is made or changed: it is never
+treated as a field that was not given. `to`, `cc` and `bcc` are text, not lists. The MCP tools hold
+to the same.
+
 These change things, so they need a token of the right scope. Mail.app is single-threaded and
 its AppleScript can wait; requests that ask it only queue work and answer **202** with a `job`
 id. One worker thread asks Mail one thing at a time, in order.
@@ -237,7 +251,7 @@ What is wrong with a request is said at once, and nothing is queued:
 
 | Answer | When |
 | --- | --- |
-| **400** `bad_request` | the body is not a JSON object, the action is not one of the seven, or `move` has no `mailbox` |
+| **400** `bad_request` | the body is not a JSON object or has a field it does not take, the action is not one of the seven, or `move` has no `mailbox` |
 | **404** `not_found` | no such message, or no such mailbox |
 | **400** `cross_account` | the mailbox is in another account |
 | **409** `already_there` | the message is already in that mailbox, in Trash, or in the archive |
@@ -354,7 +368,7 @@ a draft's file names and cannot attach a file.
 | **400** `confirm_required` | there is no `confirm` |
 | **409** `stale` | `confirm` is not the draft's current `revision`: its text, recipients or files changed since it was read |
 | **409** `not_sendable` | the draft is already sending, sent or unknown |
-| **400** `bad_request` | the draft has no recipient in `to`, or no address in `from` |
+| **400** `bad_request` | the query has anything but `confirm`; or the draft has no recipient in `to`, or no address in `from` |
 | **409** `message_gone` | the message a reply or a forward is about is not in Mail any more |
 | **409** `not_real_mailbox` | the server runs on a folder given with `--mail`, or with `--no-mail` |
 | **503** `busy` | 200 changes already wait for Mail |

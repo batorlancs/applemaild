@@ -3,7 +3,7 @@
 Builds the search store, starts the server, and compares every answer with
 tests/fixtures/out/expected.json. All data here is invented, so failures print what differs.
 """
-import argparse, collections, fcntl, hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, urllib.parse
+import argparse, collections, fcntl, hashlib, http.client, json, os, shutil, sqlite3, subprocess, sys, tempfile, unicodedata, urllib.parse
 sys.path.insert(0, os.path.dirname(__file__))
 from client import Server, Checks, HttpError, all_pages
 
@@ -338,6 +338,32 @@ try:
         except Exception as e:
             status = repr(e)
         c.ok(f"an odd request gets an answer: {path[:60]}", status in (200, 400, 404, 409, 414, 431), str(status))
+    # A filter that is misspelled or makes no sense is refused by name: left out, it would give more
+    # than was asked for, and a cursor left out gives the first page again, for ever.
+    lists = ("/v1/messages?", "/v1/conversations?", "/v1/search?q=lighthouse&", "/v1/search?q=lighthouse&in=subject&")
+    wrong = [("unread", "maybe"), ("unread", ""), ("flagged", "yes"), ("attachments", "2"), ("brief", "on"), ("since", "nonsense"), ("until", "2026-13-01"),
+             ("since", "2026-02-30"), ("limit", "abc"), ("limit", "0"), ("limit", "501"), ("role", "inbx"), ("in", "nowhere"), ("before", "garbage"), ("before", ""), ("unred", "1"), ("Unread", "1")]
+    refused = [(at + f"{k}={v}", k) for at in lists for k, v in wrong if not (k == "in" and "in=" in at)]
+    refused += [("/v1/messages?unread=1&unread=0", "unread"), ("/v1/messages?before=20", "before"), ("/v1/messages?q=a&in=body", "in"), ("/v1/search?q=lighthouse&in=all&before=20", "before"),
+                ("/v1/mailboxes?acount=x", "acount"), ("/v1/accounts?unread=1", "unread"), ("/v1/health?x=1", "x"), ("/v1/changes?sinc=1", "sinc"), ("/v1/events?sinc=1", "sinc"),
+                (f"/v1/messages/{row}?max_chars=-3", "max_chars"), (f"/v1/messages/{row}?html=maybe", "html"), (f"/v1/messages/{row}/files/2?pth=1", "pth"), (f"/v1/messages/{row}/raw?html=1", "html")]
+    def refusal(path):
+        """(status, body); no body when it is taken, because that of `/v1/events` never ends."""
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10)
+        try:
+            conn.request("GET", path, headers={"Authorization": f"Bearer {srv.token}"}); r = conn.getresponse()
+            return r.status, r.read() if r.status != 200 else b"{}"
+        finally:
+            conn.close()
+    for path, name in refused:
+        status, raw = refusal(path)
+        c.ok(f"refused by name: {path}", status == 400 and f"'{name}'" in json.loads(raw)["error"]["message"], f"{status} {raw[:120]}")
+    for path in ("/v1/messages?unread=true&flagged=0&attachments=false&brief=1&since=2024-02-29&until=1798502400&limit=500&role=outbox", "/v1/messages?&limit=5&", f"/v1/messages/{row}?html=1&max_chars=0"):
+        c.eq(f"still taken: {path}", srv.status(path), 200)
+    for tool, arguments, name in (("mail_list", {"unread": "maybe"}, "unread"), ("mail_list", {"unred": True}, "unred"), ("mail_list", {"q": "lighthouse"}, "q"), ("mail_search", {"q": "lighthouse", "since": "last week"}, "since"),
+                                  ("mail_search", {"q": "lighthouse", "limit": 5000}, "limit"), ("mail_read", {"id": str(row), "max": 5}, "max"), ("mail_folders", {"account": "x"}, "account")):
+        out = json.loads(srv.raw("/mcp", method="POST", body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}))[2])["result"]
+        c.ok(f"MCP {tool}: {name} is refused by name", out["isError"] and f"'{name}'" in out["content"][0]["text"], str(out)[:200])
     for body in ("", "{", "[]", "null", "{\"jsonrpc\":\"2.0\",\"id\":1}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}",
                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mail_read\",\"arguments\":{\"id\":{\"a\":[1,2]}}}}",
                  "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/call\",\"params\":{\"name\":\"mail_search\",\"arguments\":{\"q\":\"\\u0000\\ud83d\",\"limit\":-4}}}",
