@@ -1,12 +1,19 @@
 # Testing
 
-Each layer answers a different question. `just check-all` runs the first three, which need no real
-mail; `just all` adds the fourth. The fifth changes mail and is run by hand.
+Each layer answers a different question. `just check-all` runs all that need no real mail; `just all`
+adds the real mailbox. The live one changes mail and is run by hand. `just quick` leaves out `e2e-live`
+and `e2e-google`, which wait for real timers: for use while working, not before a pull request.
+
+`check-all` notes in `out/checked` which files it passed on (`tests/tree.sh`), and a hook refuses
+`gh pr create` for a commit with other files. Two more hooks run the guard and `blood check` after
+each edit, and with the lint and the notes check before an agent stops (`.claude/hooks/`).
 
 | Layer | Command | Runs on | Answers |
 | --- | --- | --- | --- |
 | Unit tests | `just test` | invented strings | does this function do what it says, and never trap on garbage |
-| Guard | `just guard` | the source | can anything here change mail outside the named places |
+| Lint | `just lint` | the source | is a failure dropped without naming it |
+| Guard | `just guard` | the source | can anything here change mail outside the named places; does the guard still catch it |
+| Notes | `just docs` | the notes | do they name what is there |
 | End to end | `just e2e` | an invented Mail folder | is every answer of every route right |
 | Real mailbox | `just e2e-real` | your mail, read-only | do the rules hold on real data, and is it fast |
 | Changes, live | `just e2e-writes-live ADDRESS` | one account of yours, by hand | does Mail really do it: marks, Trash, sending |
@@ -17,6 +24,16 @@ mail; `just all` adds the fourth. The fifth changes mail and is run by hand.
 
 `*_tests.blood` beside the code. `lib/mime` and `lib/htmltext` also have fuzz tests: random
 and damaged input must never trap, because a trap ends the process.
+
+`server/send_tests.blood` runs the real worker with a pretend Mail that fails, gives no answer or
+forgets a row, in random orders of sending, sending again, editing and restarting, and checks that no
+draft goes out twice. A longer run: `blood test -k "whatever happens" --seeds 0:200` (50 s).
+
+## The guard
+
+`tests/guard.py` works from lists of what is allowed: a call, a route or an address that is not on
+them is refused, and the message says what to do instead. `tests/guard_selftest.py` breaks each rule
+once in a copy and expects to be caught. A new rule comes with a case there.
 
 ## End to end on invented mail
 
@@ -44,7 +61,8 @@ flag, move, partial file becoming whole): see `tests/fixtures/README.md`.
 `tests/e2e/live.py` changes a copy of the invented mail under the running server and listens on
 `/v1/events`. Its main check is a client that knows the mailbox only from events: after 60 random
 changes, dropped connections and a restart, its copy must equal the truth. `--seed N` gives
-another sequence, `--steps N` a longer one. It also adds hundreds of messages a second while the
+another sequence, `--steps N` a longer one. It runs as five parts beside each other, each with a
+server and a copy of the mail of its own; `--part NAME` runs one. `google.py` does the same. It also adds hundreds of messages a second while the
 server reads, and checks that none is ever shown without its subject or sender. That bug was found
 with the first real mails, not with the invented ones.
 
@@ -52,7 +70,8 @@ with the first real mails, not with the invented ones.
 
 Three layers, because the last step, Mail doing it, cannot run on invented mail.
 
-- **Unit tests** (`server/writes_tests.blood`, `server/door_tests.blood`): what Mail would be
+- **Unit tests** (`server/actions_tests.blood`, `jobs_`, `drafts_`, `answers_`, `recipients_`, `worker_`,
+  `door_`, and `lib/mailapp/change_tests.blood` for the scripts): what Mail would be
   asked for every action on a Gmail-shaped and a folder-shaped account (`plan_action`), that
   nothing but the five harmless verbs can come out of it, the order and the limits of the job
   queue, what counts as an address and as a recipient with a name, who a reply goes to, the
@@ -84,8 +103,8 @@ Three layers, because the last step, Mail doing it, cannot run on invented mail.
   on the event stream, and checks that nothing is left in Mail's Drafts. It runs a server of
   its own with a folder of its own, and takes 5 to 10 minutes on Gmail. Each run costs Mail
   three of the 30 to 60 messages it can make by script before it has to be started again
-  (`docs/findings.md`): do not run it in a loop. Run it after a change to
-  `server/writes.blood` or to the `@writes` block, and after a macOS update.
+  (`docs/findings/sending.md`): do not run it in a loop. Run it after a change to
+  `server/worker.blood` or `lib/mailapp/change.blood`, and after a macOS update.
 
 ## The ping from Google
 

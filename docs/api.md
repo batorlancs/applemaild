@@ -254,7 +254,7 @@ run in order, and each looks the message up again when its turn comes. Mail must
 applemaild does not start it for a change.
 
 **Gmail.** Gmail keeps every message in All Mail and files it under labels, which Mail shows as
-mailboxes. Through Mail, measured on a Gmail account (`docs/findings.md`):
+mailboxes. Through Mail, measured on a Gmail account (`docs/findings/actions.md`):
 
 - `read`, `unread`, `flag`, `unflag` and `trash` work as everywhere.
 - `move` into a mailbox files the message under it, and it stays in the ones it was in: a
@@ -270,6 +270,9 @@ Accounts with plain folders (Exchange, other IMAP) are moved the plain way. That
 tests but was not run against a live account.
 
 ### Drafts
+
+When applemaild's own store cannot be read or written, every draft route answers **500**
+`store_error`: never an empty list or "no such draft".
 
 Drafts live only in applemaild's own folder: the draft in `store.db`, its files beside it. They
 are never put in Mail's Drafts, and nothing is sent until someone sends one. They are in tables
@@ -393,23 +396,23 @@ is sent, about half a second, until Mail is quit and started hidden again. Mail 
 brought to the front for it: the window is behind the window of the program you are working
 in, and seen only where that leaves Mail uncovered. Nothing in Mail's scripting sends
 without it then, also not a reply "without a window" or hiding Mail afterwards
-(`docs/findings.md`). Someone typing in Mail at that moment could type into it.
+(`docs/findings/sending.md`). Someone typing in Mail at that moment could type into it.
 
 **Mail can send 30 to 60 mails by script, then it has to be started again.** Each message made
-by script holds on to a little of Mail for good (`docs/findings.md`); after 30 to 60 of them
+by script holds on to a little of Mail for good (`docs/findings/sending.md`); after 30 to 60 of them
 since Mail was opened, Mail answers no script any more, also none for an action or for
 downloading a file. applemaild cannot cure that and never quits Mail itself. A job then ends
 `failed` with "Mail does not answer scripts; quit Mail and open it again", and nothing was
 sent or changed: both scripts first ask Mail something small and wait 8 s for it. The one job
 that meets the worn-out Mail first may still end `unknown`, after 30 s. On a Mac where the
 owner has turned off the system feature flag `Mail/Linwood` no such limit was seen
-(`docs/findings.md` has the command and how to undo it).
+(`docs/findings/sending.md` has the command and how to undo it).
 
 **How the text arrives.** As it was written, in the plain-text part line for line and in the
 HTML part Mail makes from it. Mail would send text that a script gives it as a quotation
 (`> ` before every line), so applemaild gives the text as a signature that it makes in Mail
 for that one mail and deletes again; for about a second during a send Mail's list of
-signatures has one called "applemaild: the text of one mail" (`docs/findings.md`). A file of
+signatures has one called "applemaild: the text of one mail" (`docs/findings/sending.md`). A file of
 the draft comes before the text in the mail, and where it stands the plain-text part has a
 line with one placeholder character. The text is plain: there is no HTML body of your own.
 

@@ -17,7 +17,7 @@ Mail.app ──writes──▶ ~/Library/Mail/V10 (index + message files)      n
 
 ## The files of `server/`
 
-In reading order:
+In reading order. From a feature to its files and tests: `.claude/skills/verify/features.md`.
 
 | File | Holds |
 | --- | --- |
@@ -31,15 +31,25 @@ In reading order:
 | `message.blood`, `paths.blood` | one message: its file, text, files |
 | `live.blood` | `/v1/events`, and the tick that follows Mail and tells the listeners |
 | `wal.blood` | tells Mail's own notes from a write that matters, by the pages in the write-ahead log |
-| `store.blood` | applemaild's own store: the search index and drafts; the indexer |
+| `store.blood` | the search index in applemaild's own store, and the indexer that fills it |
+| `draftstore.blood` | drafts and their files in the same store, each function one statement or one transaction |
 | `datadir.blood` | the rest of applemaild's own folder: the tokens, Google's permission, copies of files, the files of drafts |
 | `find.blood`, `findserve.blood` | the ranked search: its index and matching; the worker that builds it, and its answer |
 | `search.blood`, `text.blood` | exact search over the store, snippets; folding, hashing, query values |
-| `writes.blood` | reversible actions, drafts (new, reply, forward) and their files, the job queue, the write worker, the news for `/v1/events` |
+| `jobs.blood` | the queue of changes and what became of each, the news for `/v1/events` |
+| `actions.blood` | reversible actions: what Mail would be asked for each (`plan_action`), and their route |
+| `drafts.blood`, `recipients.blood`, `answers.blood` | a draft's fields and JSON; who it goes to; what a reply or forward starts with |
+| `draftroutes.blood` | the routes of drafts, their files and sending, one function each |
+| `worker.blood` | the second thread, which takes the jobs one by one: the only code that needs `mailapp.Change` |
 | `mcp.blood` | the same reads as MCP tools, plus action/draft tools for a stronger token, send only with the dangerous flag |
-| `mailapp.blood` | the only file that talks to Mail.app: reading help outside `@writes`, actions and send inside it |
 | `google.blood`, `googleallow.blood` | asks Google whether there is new Gmail, and the command that allows it (`google.md`) |
 | `findlab.blood` | `try-find`: runs the ranked search for `bench/find` |
+
+`lib/mailapp` is a package of its own, the only one that may start a program (`caps: [.Process]`), and
+holds two services. `Ask` (`ask.blood`) changes nothing in Mail: is it running, check for new mail,
+save an attachment. `Change` (`change.blood`) holds the two scripts that do. A function that can reach
+either says so in its `needs`, up to `main.blood`, which puts the real ones in place; a test puts a
+pretend Mail there (`server/send_tests.blood`).
 
 ## serve
 
@@ -68,9 +78,9 @@ In reading order:
 - **Live updates** (`server/live.blood`): the tick that follows Mail also tells the listeners of
   `/v1/events`. Requests and ticks share one thread, so a client that connects cannot miss a
   change between its first event and the next. A client that does not read is cut off at 1 MB.
-- **Mail.app** (`server/mailapp.blood`): the only file that talks to it. Start hidden, check for
+- **Mail.app** (`lib/mailapp`): the only package that talks to it. Start hidden, check for
   new mail, save one attachment. Only for the real mailbox, never for a folder given with `--mail`.
-- **Changes** (`server/writes.blood`): actions, drafts and sending. A route checks the request
+- **Changes** (`server/jobs.blood`, `server/worker.blood`): actions, drafts and sending. A route checks the request
   (`plan_action` for an action), queues a job under the state mutex and answers 202. A second
   thread (`run_writes`) takes the jobs in the order they came and asks Mail one thing at a time,
   with `osascript` and a 30 s limit, outside the mutex. An action is queued by the message's
@@ -80,7 +90,9 @@ In reading order:
   applemaild's own sentences, picked by AppleScript's error number: never Mail's words, which
   can name a mailbox or an address. Drafts are the `drafts` table of `store.db`, opened by
   `open_drafts`, which never empties the index; a send that the server did not see end becomes
-  `unknown` at the next start. A draft's files are rows of `draft_files` and bytes under
+  `unknown` at the next start. A draft goes to Mail only while it is `sending`, and only a draft that is
+  `sending` can be noted as ended, so work that is in the queue twice cannot send it twice. A store that
+  cannot be read or written answers **500** `store_error`, never "no such draft". A draft's files are rows of `draft_files` and bytes under
   `drafts/<draft>/<file>/` in applemaild's folder; adding or removing one moves the draft a
   revision on, like any other change to what would go out. A reply or a forward is Mail's own
   (`reply`, `forward`), for the headers and the answered mark, with Mail's recipients and text

@@ -80,7 +80,7 @@ A draft is a new message, a reply or a forward, with recipients by name and with
 goes out exactly as it stands when you send it. Changes and sending go through Mail.app's
 scripting, which has limits of its own: on Gmail accounts a message cannot be archived, and
 the text is plain (it arrives as written). Both are in
-[docs/api.md](docs/api.md), with how they were measured in [docs/findings.md](docs/findings.md).
+[docs/api.md](docs/api.md), with how they were measured in [docs/findings/](docs/findings/).
 
 All routes, filters and tools: [docs/api.md](docs/api.md).
 
@@ -95,18 +95,19 @@ Setup: [docs/google.md](docs/google.md).
 ## Work on it
 
 ```sh
-just check-all      # checks, unit tests, safety guard, end to end. Invented mail only
+just quick          # while working: all but the tests that wait for real timers
+just check-all      # checks, lint, unit tests, safety guard, end to end. Invented mail only
 just all            # the same, and the rules on your real mailbox
 ./run               # build, install to ~/.local/bin, restart the LaunchAgent if there is one
 ```
 
 `main` changes only through pull requests, tested on a Mac before they are opened: how that goes is in
-[AGENTS.md](AGENTS.md#shipping-a-change).
+[the `pr` skill](.claude/skills/pr/SKILL.md).
 
 Start with [AGENTS.md](AGENTS.md), for people too. Then:
 [architecture](docs/architecture.md) ·
 [Mail's store](docs/mail-store.md) ·
-[measurements](docs/findings.md) ·
+[measurements](docs/findings/) ·
 [when something is wrong](docs/troubleshooting.md) ·
 [search](docs/search-engines.md) ·
 [testing](docs/testing.md) ·

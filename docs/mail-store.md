@@ -1,6 +1,6 @@
 # Mail's store, as applemaild reads it
 
-Measured facts are in `docs/findings.md`. This is how the code uses them.
+Measured facts are in `docs/findings/store.md`. This is how the code uses them.
 
 ## Index (`MailData/Envelope Index`, SQLite, opened read-only)
 
