@@ -134,7 +134,7 @@ fn account_names(path: str) -> Map<str, (str, str)> needs { sqlite3.Lib } {
 
 /// Fills a list where slot `row number` holds the position of that row, for row numbers up to
 /// the highest one in the table.
-fn slots(db: sqlite3.Db, table: str) -> Vec<u32> needs { sqlite3.Lib } fails { sqlite3.Error } {
+fn slots_of(db: sqlite3.Db, table: str) -> Vec<u32> needs { sqlite3.Lib } fails { sqlite3.Error } {
     let max = db.int("SELECT coalesce(max(ROWID), 0) FROM ${table}")?
     Vec.filled<u32>(std.num.max(max, 0).to_u64() + 1, NONE)
 }
@@ -144,90 +144,90 @@ fn slot(list: Vec<u32>, row: i64) -> u32 {
     list[row.to_u64()]
 }
 
-pub fn Snapshot.load(index: str, accounts_db: str) -> Snapshot needs { sqlite3.Lib } fails { sqlite3.Error } {
-    let t0 = std.perf.now_ns()
-    let names = account_names(accounts_db)
-    let db = sqlite3.Db.open_read(index)?
-    defer db.close()
-    // One transaction, so that every query sees the index as it was at the first one. Without it
-    // a message that Mail adds in between comes without its subject, or past the end of a list.
-    // It does not hold up Mail, whose index has a write-ahead log.
-    db.exec("BEGIN")?
+/// A picture with nothing in it, which the steps of `Snapshot.load` fill.
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        accounts: [], mailboxes: [], addr_name: [], addr_mail: [], subjects: [], addr_fold: [], subject_fold: [], addr_blob: [], addr_ends: [], subject_blob: [], subject_ends: [],
+        rowid: [], key: [], mailbox: [], subject: [], prefix: [], prefixes: [], sender: [], received: [], sent: [], bits: [], size: [], conversation: [], files: [],
+        recip_from: [], recip_addr: [], recip_kind: [], label_from: [], label_box: [], in_mailbox: [], by_rowid: [], by_key: Map.new(), by_conversation: Map.new(), load_ns: 0,
+    }
+}
 
-    // Mailboxes, and the accounts they name.
-    let accounts: Vec<Account> = []
+/// Where the rows of the tables that messages point to stand in the picture's lists.
+struct Slots {
+    mailbox: Vec<u32>
+    address: Vec<u32>
+    subject: Vec<u32>
+}
+
+/// The mailboxes, and the accounts they name.
+fn Snapshot.read_mailboxes(mut s: Snapshot, db: sqlite3.Db, names: Map<str, (str, str)>, mut slots: Slots) needs { sqlite3.Lib } fails { sqlite3.Error } {
     let account_at: Map<str, u64> = Map.new()
-    let mailboxes: Vec<Mailbox> = []
-    let box_slot = slots(db, "mailboxes")?
+    slots.mailbox = slots_of(db, "mailboxes")?
     let q = db.prepare("SELECT ROWID, url FROM mailboxes ORDER BY ROWID")?
     while q.next()? {
         let url = q.text(1)
         let (kind, account, path) = split_url(url)
         let at = if account_at.get_view(account) is .Some(found) { found } else {
-            let n = accounts.len()
+            let n = s.accounts.len()
             let (name, address) = names.get((account)) ?? ("", "")
-            accounts.push(Account { id: account.clone(), kind: kind.clone(), name, address })
+            s.accounts.push(Account { id: account.clone(), kind: kind.clone(), name, address })
             account_at.insert(account.clone(), n)
             n
         }
-        box_slot[q.int(0).to_u64()] = mailboxes.len().to_u32()
-        mailboxes.push(Mailbox { rowid: q.int(0), key: hash(7, url), account: at, url, path: path.clone(), name: last_part(path), role: role_of(path), unread: 0 })
+        slots.mailbox[q.int(0).to_u64()] = s.mailboxes.len().to_u32()
+        s.mailboxes.push(Mailbox { rowid: q.int(0), key: hash(7, url), account: at, url, path: path.clone(), name: last_part(path), role: role_of(path), unread: 0 })
     }
     q.finalize()
+}
 
-    // Senders and recipients share one table of addresses.
-    let addr_name: Vec<str> = []
-    let addr_mail: Vec<str> = []
-    let addr_fold: Vec<str> = []
-    let addr_slot = slots(db, "addresses")?
+/// Senders and recipients share one table of addresses.
+fn Snapshot.read_addresses(mut s: Snapshot, db: sqlite3.Db, mut slots: Slots) needs { sqlite3.Lib } fails { sqlite3.Error } {
+    slots.address = slots_of(db, "addresses")?
     let q = db.prepare("SELECT ROWID, address, comment FROM addresses")?
     while q.next()? {
-        addr_slot[q.int(0).to_u64()] = addr_mail.len().to_u32()
+        slots.address[q.int(0).to_u64()] = s.addr_mail.len().to_u32()
         let mail = q.text(1)
         let name = q.text(2)
-        addr_fold.push(fold("${name} ${mail}"))
-        addr_mail.push(mail)
-        addr_name.push(name)
+        s.addr_fold.push(fold("${name} ${mail}"))
+        s.addr_mail.push(mail)
+        s.addr_name.push(name)
     }
     q.finalize()
+    let (blob, ends) = pack(s.addr_fold)
+    s.addr_blob = blob
+    s.addr_ends = ends
+}
 
-    let subjects: Vec<str> = []
-    let subject_fold: Vec<str> = []
-    let subject_slot = slots(db, "subjects")?
+fn Snapshot.read_subjects(mut s: Snapshot, db: sqlite3.Db, mut slots: Slots) needs { sqlite3.Lib } fails { sqlite3.Error } {
+    slots.subject = slots_of(db, "subjects")?
     let q = db.prepare("SELECT ROWID, subject FROM subjects")?
     while q.next()? {
-        subject_slot[q.int(0).to_u64()] = subjects.len().to_u32()
+        slots.subject[q.int(0).to_u64()] = s.subjects.len().to_u32()
         let text = q.text(1)
-        subject_fold.push(fold(text))
-        subjects.push(text)
+        s.subject_fold.push(fold(text))
+        s.subjects.push(text)
     }
     q.finalize()
+    let (blob, ends) = pack(s.subject_fold)
+    s.subject_blob = blob
+    s.subject_ends = ends
+}
 
-    // Messages, newest first.
+/// The messages, newest first.
+fn Snapshot.read_messages(mut s: Snapshot, db: sqlite3.Db, slots: Slots) needs { sqlite3.Lib } fails { sqlite3.Error } {
     let total = std.num.max(db.int("SELECT count(*) FROM messages WHERE deleted = 0")?, 0).to_u64()
-    let rowid: Vec<i64> = Vec.with_capacity(total)
-    let key: Vec<u64> = Vec.with_capacity(total)
-    let mailbox: Vec<u32> = Vec.with_capacity(total)
-    let subject: Vec<u32> = Vec.with_capacity(total)
-    let prefix: Vec<u16> = Vec.with_capacity(total)
-    let prefixes: Vec<str> = [""]
+    s.make_room(total)
+    s.by_rowid = slots_of(db, "messages")?
+    s.prefixes = [""]
     let prefix_at: Map<str, u16> = Map.new()
     let lead = std.bytes.Bytes.new()
-    let sender: Vec<u32> = Vec.with_capacity(total)
-    let received: Vec<i64> = Vec.with_capacity(total)
-    let sent: Vec<i64> = Vec.with_capacity(total)
-    let bits: Vec<u8> = Vec.with_capacity(total)
-    let size: Vec<i64> = Vec.with_capacity(total)
-    let conversation: Vec<i64> = Vec.with_capacity(total)
-    let by_rowid = slots(db, "messages")?
-    let by_key: Map<u64, u32> = Map.new()
-    let by_conversation: Map<i64, Vec<u32>> = Map.new()
     let header = std.bytes.Bytes.new()
     let q = db.prepare("SELECT m.ROWID, m.mailbox, m.subject, m.sender, m.date_received, m.date_sent, m.flags, m.read, m.flagged, m.size, m.conversation_id, g.message_id_header, m.subject_prefix FROM messages m LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id WHERE m.deleted = 0 ORDER BY m.date_received DESC, m.ROWID DESC")?
     while q.next()? {
-        let at = rowid.len().to_u32()
+        let at = s.rowid.len().to_u32()
         let row = q.int(0)
-        let b = slot(box_slot, q.int(1))
+        let b = slot(slots.mailbox, q.int(1))
         if b == NONE { continue }
         let flags = q.int(6)
         let bit: u8 = 0
@@ -238,8 +238,8 @@ pub fn Snapshot.load(index: str, accounts_db: str) -> Snapshot needs { sqlite3.L
 
         // The key: the account and the Message-ID header, so it survives Mail renumbering its
         // rows. A message without that header falls back to what else identifies it.
-        let home = mailboxes[b.to_u64()]
-        let seed = hash(0, accounts[home.account].id)
+        let home = s.mailboxes[b.to_u64()]
+        let seed = hash(0, s.accounts[home.account].id)
         header.clear()
         let k: u64 = 0
         if q.bytes_into(11, mut header) > 0 {
@@ -254,131 +254,168 @@ pub fn Snapshot.load(index: str, accounts_db: str) -> Snapshot needs { sqlite3.L
         }
         // A second copy of the same message in another folder gets a key of its own. The copy
         // in the folder that ranks lower keeps the plain key.
-        if by_key.get_view(k) is .Some(other) {
-            let theirs = mailboxes[mailbox[other.to_u64()].to_u64()]
+        if s.by_key.get_view(k) is .Some(other) {
+            let theirs = s.mailboxes[s.mailbox[other.to_u64()].to_u64()]
             if rank(home.role) < rank(theirs.role) {
                 let moved = hash(k, theirs.url)
-                key[other.to_u64()] = moved
-                by_key.insert(moved, other)
+                s.key[other.to_u64()] = moved
+                s.by_key.insert(moved, other)
             } else {
                 k = hash(k, home.url)
-                if by_key.contains(k) { k = hash(k, "${row}") }
+                if s.by_key.contains(k) { k = hash(k, "${row}") }
             }
         }
-        by_key.insert(k, at)
+        s.by_key.insert(k, at)
 
-        by_rowid[row.to_u64()] = at
-        rowid.push(row)
-        key.push(k)
-        mailbox.push(b)
-        subject.push(slot(subject_slot, q.int(2)))
+        s.by_rowid[row.to_u64()] = at
+        s.rowid.push(row)
+        s.key.push(k)
+        s.mailbox.push(b)
+        s.subject.push(slot(slots.subject, q.int(2)))
         lead.clear()
         if q.bytes_into(12, mut lead) == 0 {
-            prefix.push(0)
+            s.prefix.push(0)
         } else {
             let text = std.text.from_utf8_lossy(lead.view_of())
             if prefix_at.get_view(text) is .Some(found) {
-                prefix.push(found)
-            } else if prefixes.len() < 65000 {
-                let n = prefixes.len().to_u16()
+                s.prefix.push(found)
+            } else if s.prefixes.len() < 65000 {
+                let n = s.prefixes.len().to_u16()
                 prefix_at.insert(text.clone(), n)
-                prefixes.push(text)
-                prefix.push(n)
+                s.prefixes.push(text)
+                s.prefix.push(n)
             } else {
-                prefix.push(0)
+                s.prefix.push(0)
             }
         }
-        sender.push(slot(addr_slot, q.int(3)))
-        received.push(q.int(4))
-        sent.push(q.int(5))
-        bits.push(bit)
-        size.push(q.int(9))
+        s.sender.push(slot(slots.address, q.int(3)))
+        s.received.push(q.int(4))
+        s.sent.push(q.int(5))
+        s.bits.push(bit)
+        s.size.push(q.int(9))
         let c = q.int(10)
-        conversation.push(c)
-        by_conversation.push_entry(c, at)
+        s.conversation.push(c)
+        s.by_conversation.push_entry(c, at)
     }
     q.finalize()
-    let n = rowid.len()
+}
 
-    // Recipients: count per message, then place.
-    let recip_from: Vec<u32> = Vec.filled<u32>(n + 1, 0)
+fn Snapshot.make_room(mut s: Snapshot, total: u64) {
+    s.rowid = Vec.with_capacity(total)
+    s.key = Vec.with_capacity(total)
+    s.mailbox = Vec.with_capacity(total)
+    s.subject = Vec.with_capacity(total)
+    s.prefix = Vec.with_capacity(total)
+    s.sender = Vec.with_capacity(total)
+    s.received = Vec.with_capacity(total)
+    s.sent = Vec.with_capacity(total)
+    s.bits = Vec.with_capacity(total)
+    s.size = Vec.with_capacity(total)
+    s.conversation = Vec.with_capacity(total)
+}
+
+/// The recipients: counted per message, then placed.
+fn Snapshot.read_recipients(mut s: Snapshot, db: sqlite3.Db, slots: Slots) needs { sqlite3.Lib } fails { sqlite3.Error } {
+    let n = s.len()
+    s.recip_from = Vec.filled<u32>(n + 1, 0)
     let q = db.prepare("SELECT message FROM recipients")?
     while q.next()? {
-        let at = slot(by_rowid, q.int(0))
-        if at != NONE { recip_from[at.to_u64() + 1] += 1 }
+        let at = slot(s.by_rowid, q.int(0))
+        if at != NONE { s.recip_from[at.to_u64() + 1] += 1 }
     }
     q.finalize()
-    for i in 0..n { recip_from[i + 1] += recip_from[i] }
-    let placed = recip_from.clone()
-    let recip_addr: Vec<u32> = Vec.filled<u32>(recip_from[n].to_u64(), NONE)
-    let recip_kind: Vec<u8> = Vec.filled<u8>(recip_from[n].to_u64(), 0)
+    for i in 0..n { s.recip_from[i + 1] += s.recip_from[i] }
+    let placed = s.recip_from.clone()
+    s.recip_addr = Vec.filled<u32>(s.recip_from[n].to_u64(), NONE)
+    s.recip_kind = Vec.filled<u8>(s.recip_from[n].to_u64(), 0)
     let q = db.prepare("SELECT message, address, type FROM recipients ORDER BY message, type, position")?
     while q.next()? {
-        let at = slot(by_rowid, q.int(0))
+        let at = slot(s.by_rowid, q.int(0))
         if at == NONE { continue }
         let to = placed[at.to_u64()].to_u64()
         placed[at.to_u64()] += 1
-        recip_addr[to] = slot(addr_slot, q.int(1))
-        recip_kind[to] = std.num.clamp(q.int(2), 0, 3).to_u8()
+        s.recip_addr[to] = slot(slots.address, q.int(1))
+        s.recip_kind[to] = std.num.clamp(q.int(2), 0, 3).to_u8()
     }
     q.finalize()
+}
 
-    // Labels, the same way.
-    let label_from: Vec<u32> = Vec.filled<u32>(n + 1, 0)
+/// The labels, the same way.
+fn Snapshot.read_labels(mut s: Snapshot, db: sqlite3.Db, slots: Slots) needs { sqlite3.Lib } fails { sqlite3.Error } {
+    let n = s.len()
+    s.label_from = Vec.filled<u32>(n + 1, 0)
     let q = db.prepare("SELECT message_id, mailbox_id FROM labels")?
     while q.next()? {
-        let at = slot(by_rowid, q.int(0))
-        if at != NONE && slot(box_slot, q.int(1)) != NONE { label_from[at.to_u64() + 1] += 1 }
+        let at = slot(s.by_rowid, q.int(0))
+        if at != NONE && slot(slots.mailbox, q.int(1)) != NONE { s.label_from[at.to_u64() + 1] += 1 }
     }
     q.finalize()
-    for i in 0..n { label_from[i + 1] += label_from[i] }
-    let placed = label_from.clone()
-    let label_box: Vec<u32> = Vec.filled<u32>(label_from[n].to_u64(), NONE)
+    for i in 0..n { s.label_from[i + 1] += s.label_from[i] }
+    let placed = s.label_from.clone()
+    s.label_box = Vec.filled<u32>(s.label_from[n].to_u64(), NONE)
     let q = db.prepare("SELECT message_id, mailbox_id FROM labels")?
     while q.next()? {
-        let at = slot(by_rowid, q.int(0))
-        let b = slot(box_slot, q.int(1))
+        let at = slot(s.by_rowid, q.int(0))
+        let b = slot(slots.mailbox, q.int(1))
         if at == NONE || b == NONE { continue }
-        label_box[placed[at.to_u64()].to_u64()] = b
+        s.label_box[placed[at.to_u64()].to_u64()] = b
         placed[at.to_u64()] += 1
     }
     q.finalize()
+}
 
-    let files: Vec<u16> = Vec.filled<u16>(n, 0)
+fn Snapshot.read_file_counts(mut s: Snapshot, db: sqlite3.Db) needs { sqlite3.Lib } fails { sqlite3.Error } {
+    s.files = Vec.filled<u16>(s.len(), 0)
     let q = db.prepare("SELECT message, count(*) FROM attachments GROUP BY message")?
     while q.next()? {
-        let at = slot(by_rowid, q.int(0))
-        if at != NONE { files[at.to_u64()] = std.num.clamp(q.int(1), 0, 65535).to_u16() }
+        let at = slot(s.by_rowid, q.int(0))
+        if at != NONE { s.files[at.to_u64()] = std.num.clamp(q.int(1), 0, 65535).to_u16() }
     }
     q.finalize()
+}
 
-    // Each mailbox's messages, newest first: its own, and those that carry it as a label.
-    let in_mailbox: Vec<Vec<u32>> = []
-    for _ in 0..mailboxes.len() { in_mailbox.push([]) }
+/// Each mailbox's messages, newest first: its own, and those that carry it as a label.
+fn Snapshot.list_by_mailbox(mut s: Snapshot) {
+    let n = s.len()
+    for _ in 0..s.mailboxes.len() { s.in_mailbox.push([]) }
     for i in 0..n {
-        let own = mailbox[i].to_u64()
-        in_mailbox[own].push(i.to_u32())
-        let unread = bits[i] & READ == 0
-        if unread { mailboxes[own].unread += 1 }
-        let l = label_from[i].to_u64()
-        while l < label_from[i + 1].to_u64() {
-            let b = label_box[l].to_u64()
+        let own = s.mailbox[i].to_u64()
+        s.in_mailbox[own].push(i.to_u32())
+        let unread = s.bits[i] & READ == 0
+        if unread { s.mailboxes[own].unread += 1 }
+        let l = s.label_from[i].to_u64()
+        while l < s.label_from[i + 1].to_u64() {
+            let b = s.label_box[l].to_u64()
             if b != own {
-                in_mailbox[b].push(i.to_u32())
-                if unread { mailboxes[b].unread += 1 }
+                s.in_mailbox[b].push(i.to_u32())
+                if unread { s.mailboxes[b].unread += 1 }
             }
             l += 1
         }
     }
+}
 
-    let (addr_blob, addr_ends) = pack(addr_fold)
-    let (subject_blob, subject_ends) = pack(subject_fold)
-    Snapshot {
-        accounts, mailboxes, addr_name, addr_mail, subjects, addr_blob, addr_ends, subject_blob, subject_ends, addr_fold, subject_fold, rowid, key, mailbox, subject, prefix, prefixes, sender,
-        received, sent, bits, size, conversation, files, recip_from, recip_addr, recip_kind,
-        label_from, label_box, in_mailbox, by_rowid, by_key, by_conversation,
-        load_ns: std.perf.now_ns() - t0,
-    }
+pub fn Snapshot.load(index: str, accounts_db: str) -> Snapshot needs { sqlite3.Lib } fails { sqlite3.Error } {
+    let t0 = std.perf.now_ns()
+    let names = account_names(accounts_db)
+    let db = sqlite3.Db.open_read(index)?
+    defer db.close()
+    // One transaction, so that every query sees the index as it was at the first one. Without it
+    // a message that Mail adds in between comes without its subject, or past the end of a list.
+    // It does not hold up Mail, whose index has a write-ahead log.
+    db.exec("BEGIN")?
+    let s = Snapshot.empty()
+    let slots = Slots { mailbox: [], address: [], subject: [] }
+    s.read_mailboxes(db, names, mut slots)?
+    s.read_addresses(db, mut slots)?
+    s.read_subjects(db, mut slots)?
+    s.read_messages(db, slots)?
+    s.read_recipients(db, slots)?
+    s.read_labels(db, slots)?
+    s.read_file_counts(db)?
+    s.list_by_mailbox()
+    s.load_ns = std.perf.now_ns() - t0
+    s
 }
 
 pub fn Snapshot.len(s: Snapshot) -> u64 { s.rowid.len() }

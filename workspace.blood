@@ -1,5 +1,5 @@
 Workspace {
-    members: ["lib/sqlite3", "lib/mime", "lib/htmltext", "server"]
+    members: ["lib/sqlite3", "lib/mime", "lib/htmltext", "lib/mailapp", "server"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

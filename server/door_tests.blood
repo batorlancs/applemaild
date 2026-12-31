@@ -1,5 +1,13 @@
 namespace applemaild
 
+/// The door with the read token alone.
+fn refused(host: Option<str>, origin: Option<str>, auth: Option<str>, port: u16, token: str) -> Option<Refusal> {
+    match auth_level(host, origin, auth, port, ApiTokens { read: token.clone(), actions: "", send: "" }) {
+        .Ok(_) => .None,
+        .Err(r) => .Some(r),
+    }
+}
+
 fn door(host: str, origin: Option<str>, auth: Option<str>) -> u16 {
     if refused(.Some(host.clone()), origin, auth, 8025, "0123456789abcdef") is .Some(r) { return r.status }
     200

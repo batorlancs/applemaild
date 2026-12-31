@@ -47,11 +47,3 @@ pub fn auth_level(host: Option<str>, origin: Option<str>, auth: Option<str>, por
     }
     .Err(Refusal { status: 401, code: "no_token", message: "send Authorization: Bearer <token>; `applemaild token` prints it" })
 }
-
-/// Kept for tests: the read token alone.
-pub fn refused(host: Option<str>, origin: Option<str>, auth: Option<str>, port: u16, token: str) -> Option<Refusal> {
-    match auth_level(host, origin, auth, port, ApiTokens { read: token.clone(), actions: "", send: "" }) {
-        .Ok(_) => .None,
-        .Err(r) => .Some(r),
-    }
-}

@@ -105,7 +105,7 @@ pub fn token_file(data_dir: str, level: u8) -> str {
 /// A token that was kept for this level, or "" when nobody made one.
 pub fn kept_token(data_dir: str, level: u8) -> str needs { std.sys.Fs } {
     let path = token_file(data_dir, level)
-    let kept = try { std.sys.Fs.read_text(path)?.trim().clone() } catch { _ => "" }
+    let kept = (std.sys.Fs.read_text(path) ?? "").trim().clone()
     if kept.len() >= 32 { kept } else { "" }
 }
 
@@ -126,4 +126,41 @@ pub fn own_token(data_dir: str, level: u8) -> str needs { std.sys.Fs, std.sys.Ra
     }
     std.sys.Fs.write(path, out.view_of().to_vec())?
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Where Mail saves the copies of files that applemaild asked it to download.
+pub fn fetched_dir(data_dir: str, key: u64) -> str {
+    "${data_dir}/fetched/${key_text(key)}"
+}
+
+/// Asks Mail to download the files of a message, at most once a minute for the same message,
+/// however often a client comes back. Mail saves copies into applemaild's folder; they are
+/// only used when Mail does not also keep the file in its own store.
+pub fn request_files(data_dir: str, key: u64, account: str, mailbox_path: str, rowid: i64) -> bool needs { std.sys.Fs, mailapp.Ask, std.sys.Clock } {
+    let dir = fetched_dir(data_dir, key)
+    let marker = "${dir}.asked"
+    let asked = try { std.sys.Fs.stat(marker)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+    if std.time.wall_ns() - asked < 60000000000 { return true }
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(marker, [])?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    made && mailapp.Ask.save_attachments(account, mailbox_path, rowid, dir)
+}
+
+/// The copy Mail saved for us of the file called `name`, when there is exactly one.
+pub fn fetched_copy(data_dir: str, key: u64, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.len() == 0 { return .None }
+    let dir = fetched_dir(data_dir, key)
+    let names = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let found: Option<str> = .None
+    for e in names {
+        let n = e.name
+        let dash = n.find("-") ?? n.len()
+        if dash >= n.len() || n[dash + 1..n.len()] != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some("${dir}/${n}")
+    }
+    found
 }

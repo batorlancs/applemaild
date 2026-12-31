@@ -1,0 +1,129 @@
+namespace applemaild
+
+// Reversible actions on messages: what Mail is asked for each, or why it is refused.
+
+/// The position of the mailbox an id names: its 16-letter id, or Mail's row number.
+fn find_mailbox_id(s: Snapshot, id: str) -> u32 {
+    for i in 0..s.mailboxes.len() {
+        if key_text(s.mailboxes[i].key) == id || "${s.mailboxes[i].rowid}" == id { return i.to_u32() }
+    }
+    NONE
+}
+
+fn box_with_role(s: Snapshot, account: u64, role: str) -> u32 {
+    for b in 0..s.mailboxes.len() {
+        if s.mailboxes[b].account == account && s.mailboxes[b].role == role { return b.to_u32() }
+    }
+    NONE
+}
+
+/// Whether message `i` is also filed under this mailbox (a Gmail label).
+fn filed_under(s: Snapshot, i: u64, mailbox: u32) -> bool {
+    for at in s.label_from[i].to_u64()..s.label_from[i + 1].to_u64() {
+        if s.label_box[at] == mailbox { return true }
+    }
+    false
+}
+
+/// What Mail is asked for one action: the mailbox the message is taken from, how, and for a move
+/// the mailbox it goes to (`NONE` otherwise).
+pub struct Planned {
+    from: u32
+    how: str
+    dest: u32
+}
+
+fn no(status: u16, code: str, message: str) -> Result<Planned, Refusal> {
+    .Err(Refusal { status, code: code.clone(), message: message.clone() })
+}
+
+/// Turns an action into what Mail is asked, or says why not. Trash and archive are moves to
+/// those mailboxes: nothing here can destroy a message.
+///
+/// Gmail keeps every message in All Mail and files it under labels, which Mail shows as
+/// mailboxes. Measured there (`docs/findings.md`): a move into a mailbox files the message under
+/// it and lasts, and so does a move to Trash. What Mail's scripting cannot do is take a label
+/// off: asked to move a message out of the inbox, Mail shows it gone until it next hears from
+/// Gmail, and then the message is back. So that is refused here, and not shown and then undone.
+pub fn plan_action(s: Snapshot, i: u64, action: str, mailbox: str) -> Result<Planned, Refusal> {
+    let home_at = s.mailbox[i]
+    let home = s.mailboxes[home_at.to_u64()]
+    let all = box_with_role(s, home.account, "all")
+    if action == "read" || action == "unread" || action == "flag" || action == "unflag" {
+        return .Ok(Planned { from: home_at, how: action.clone(), dest: NONE })
+    }
+    if action == "trash" {
+        if home.role == "trash" { return no(409, "already_there", "this message is already in Trash") }
+        let dest = box_with_role(s, home.account, "trash")
+        if dest == NONE { return no(404, "no_destination", "this account has no Trash mailbox") }
+        return .Ok(Planned { from: home_at, how: "move", dest })
+    }
+    if action == "archive" {
+        let dest = box_with_role(s, home.account, "archive")
+        if dest == NONE && all != NONE { return no(409, "not_possible", "Mail's scripting cannot take a Gmail message out of the inbox, so it cannot be archived from here") }
+        if dest == NONE { return no(404, "no_destination", "this account has no archive mailbox") }
+        if dest == home_at { return no(409, "already_there", "this message is already in the archive") }
+        return .Ok(Planned { from: home_at, how: "move", dest })
+    }
+    if action == "move" {
+        if mailbox.len() == 0 { return no(400, "bad_request", "mailbox is needed for move") }
+        let dest = find_mailbox_id(s, mailbox)
+        if dest == NONE { return no(404, "not_found", "no such mailbox") }
+        if s.mailboxes[dest.to_u64()].account != home.account { return no(400, "cross_account", "move is only inside one account") }
+        if dest == home_at || filed_under(s, i, dest) { return no(409, "already_there", "this message is already in that mailbox") }
+        if all != NONE && dest != all && (home.role == "trash" || home.role == "junk") {
+            return no(409, "not_possible", "out of Gmail's Trash or Spam a message goes to All Mail first: move it there, then to the mailbox")
+        }
+        return .Ok(Planned { from: home_at, how: "move", dest })
+    }
+    no(400, "bad_request", "action must be read, unread, flag, unflag, move, archive or trash")
+}
+
+/// What the script that changes a message is given, as Mail's index stands now; or why the
+/// action cannot be done any more.
+pub fn action_args(s: Snapshot, w: Work) -> Result<Vec<str>, str> {
+    let .Some(at) = s.by_key.get_view(w.message) else { return .Err("this message is not there any more") }
+    let i = at.to_u64()
+    let plan = match plan_action(s, i, w.action, w.mailbox) {
+        .Ok(p) => p,
+        .Err(r) => return .Err(r.message.clone()),
+    }
+    let from = s.mailboxes[plan.from.to_u64()]
+    let dest_path = if plan.dest == NONE { "" } else { s.mailboxes[plan.dest.to_u64()].path.clone() }
+    .Ok([s.accounts[from.account].id.clone(), from.path.clone(), "${s.rowid[i]}", plan.how.clone(), dest_path])
+}
+
+fn action_route(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> u16 {
+    let c = std.json.Cursor.new(body)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return problem(mut o, 400, "bad_request", "body must be a JSON object") }
+    if kind != .Object { return problem(mut o, 400, "bad_request", "body must be a JSON object") }
+    let id = opt_text(c, "id") ?? ""
+    let action = opt_text(c, "action") ?? ""
+    let mailbox = opt_text(c, "mailbox") ?? ""
+    let .Some(i) = find_message(st.snap, id) else { return problem(mut o, 404, "not_found", "no such message") }
+    let plan = match plan_action(st.snap, i, action, mailbox) {
+        .Ok(p) => p,
+        .Err(r) => return problem(mut o, r.status, r.code, r.message),
+    }
+    // Gmail drops a label that is put on a message fresh out of Trash, after Mail said done.
+    let message = st.snap.key[i]
+    let now_ns = std.perf.now_ns()
+    let from_role = st.snap.mailboxes[plan.from.to_u64()].role.clone()
+    let gmail = box_with_role(st.snap, st.snap.mailboxes[plan.from.to_u64()].account, "all") != NONE
+    let to_trash = plan.dest != NONE && st.snap.mailboxes[plan.dest.to_u64()].role == "trash"
+    if plan.how == "move" && !to_trash {
+        let left = rest_left(st.writes, message, now_ns)
+        if left > 0 { return problem(mut o, 409, "too_soon", "this message just came out of Trash; Gmail takes a move back that follows too closely, so ask again in ${left} s") }
+    }
+    // Asked last, so that a test folder still says what else is wrong with a request.
+    if !st.cfg.control_mail {
+        return problem(mut o, 409, "not_real_mailbox", "actions need the real Mail mailbox; --mail and --no-mail keep this server read-only")
+    }
+    if st.writes.queue.len() >= QUEUE_CAP { return problem(mut o, 503, "busy", "too many changes are waiting for Mail; ask again later") }
+    if gmail && plan.how == "move" && (from_role == "trash" || from_role == "junk") { note_restored(mut st.writes, message, now_ns) }
+    let job = enqueue_action(mut st.writes, message, action, mailbox)
+    o.push_byte('{')
+    j_num(mut o, "job", job)
+    close(mut o, '}')
+    202
+}

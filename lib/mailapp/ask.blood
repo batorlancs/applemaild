@@ -1,0 +1,115 @@
+namespace mailapp
+
+// What applemaild asks of Mail.app and of this Mac that can change no message: start Mail without
+// a window, look for new mail, save attachments (which makes Mail download them), and a few
+// questions. What can change mail is in `change.blood`, behind a service of its own.
+
+/// The script that saves every attachment of one message into a folder. Saving makes Mail
+/// download what it does not have, and from then on Mail keeps each file in its own store,
+/// under the right part number. All of them, because Mail's name for an attachment is not
+/// always the name the message gives it, so one cannot be picked by name.
+const SAVE_ATTACHMENTS: str = r#"on run argv
+set accountId to item 1 of argv
+set boxPath to item 2 of argv
+set rowId to (item 3 of argv) as integer
+set destDir to item 4 of argv
+set n to 0
+tell application "Mail"
+set box to mailbox boxPath of account id accountId
+set msg to first message of box whose id is rowId
+repeat with a in mail attachments of msg
+set n to n + 1
+try
+save a in POSIX file (destDir & "/" & n & "-" & (name of a))
+end try
+end repeat
+end tell
+return n
+end run"#
+
+/// Asks Mail to look for new mail in every account. Only when it runs: `tell` alone would start
+/// Mail again each time the user quits it. The timeout keeps checks from piling up when Mail hangs.
+const CHECK: str = r#"if application "Mail" is running then
+with timeout of 4 seconds
+tell application "Mail" to check for new mail
+end timeout
+end if"#
+
+/// Runs the check in its second argument, but with `unless-locked` only while the screen is not locked.
+const CHECK_WHEN: str = r#"if [ "$1" = unless-locked ] && /usr/sbin/ioreg -n Root -d1 | /usr/bin/grep -q '"IOConsoleLocked" = Yes'; then exit 0; fi
+exec /usr/bin/osascript -e "$2""#
+
+/// The same for the one account that is signed in with this address.
+const CHECK_ONE: str = r#"on run argv
+if application "Mail" is running then
+with timeout of 4 seconds
+tell application "Mail" to check for new mail for (first account whose user name is (item 1 of argv))
+end timeout
+end if
+end run"#
+
+/// Everything here is safe to ask at any time. A function that needs it says so in its `needs`,
+/// and nothing in the server may need `std.sys.Process` itself (`tests/guard.py`).
+pub shareable service Ask {
+    fn mail_is_running() -> bool;
+    /// Opens Mail in the background with no window, so it can fetch. Does nothing when it runs.
+    fn start_mail_hidden() -> bool;
+    /// Takes about 40 ms of processor time beside the server, which does not wait for it.
+    fn check_for_new_mail(even_locked: bool) -> bool;
+    /// The same for the one account that is signed in with this address.
+    fn check_account(address: str) -> bool;
+    /// Asks Mail to save the attachments of one message into `dest_dir`.
+    fn save_attachments(account: str, mailbox_path: str, rowid: i64, dest_dir: str) -> bool;
+    fn screen_is_locked() -> bool;
+    /// Opens a page in the browser.
+    fn open_page(url: str) -> bool;
+    /// Starts `applemaild index` beside the server. It reads Mail's files and writes only
+    /// applemaild's own store; a second one that finds the first running leaves at once.
+    fn start_indexer(program: str, mail_root: str, accounts_db: str, data_dir: str) -> bool;
+}
+
+pub layer AskMac: Ask needs { std.sys.Process } {
+    fn mail_is_running() -> bool { says_yes("/usr/bin/pgrep", ["-x", "Mail"]) }
+
+    fn start_mail_hidden() -> bool { start(["/usr/bin/open", "-g", "-j", "-b", "com.apple.mail"]) }
+
+    fn check_for_new_mail(even_locked: bool) -> bool {
+        start(["/bin/sh", "-c", CHECK_WHEN, "sh", if even_locked { "always" } else { "unless-locked" }, CHECK])
+    }
+
+    fn check_account(address: str) -> bool { start(["/usr/bin/osascript", "-e", CHECK_ONE, "--", address.clone()]) }
+
+    fn save_attachments(account: str, mailbox_path: str, rowid: i64, dest_dir: str) -> bool {
+        start(["/usr/bin/osascript", "-e", SAVE_ATTACHMENTS, "--", account.clone(), mailbox_path.clone(), "${rowid}", dest_dir.clone()])
+    }
+
+    fn screen_is_locked() -> bool {
+        says_yes("/bin/sh", ["-c", r#"/usr/sbin/ioreg -n Root -d1 | /usr/bin/grep -q '"IOConsoleLocked" = Yes'"#])
+    }
+
+    fn open_page(url: str) -> bool { start(["/usr/bin/open", url.clone()]) }
+
+    fn start_indexer(program: str, mail_root: str, accounts_db: str, data_dir: str) -> bool {
+        start([program.clone(), "index", "--quiet", "--mail", mail_root.clone(), "--accounts", accounts_db.clone(), "--data", data_dir.clone()])
+    }
+}
+
+/// Runs a small program that answers with its exit code. One that cannot be run is a no.
+fn says_yes(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 2000000000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.Nonzero { .. } | std.sys.IoError { .. } => false }
+}
+
+/// Starts a program and does not wait for it. The shell in between exits at once, so the
+/// program is not left behind as a finished child of this one.
+fn start(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("\"$@\" >/dev/null 2>&1 &")
+    cmd.args.push("sh")
+    for a in argv { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = 5000000000
+    try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.Nonzero { .. } | std.sys.IoError { .. } => false }
+}

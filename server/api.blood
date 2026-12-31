@@ -81,8 +81,8 @@ pub fn list_conversations(mut o: std.bytes.Bytes, s: Snapshot, q: [u8], revision
 }
 
 /// `POST /v1/refresh`: asks Mail to look for new mail now, and loads its index again.
-fn refresh_now(mut st: State, mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
-    let asked = st.cfg.control_mail && check_for_new_mail(true)
+fn refresh_now(mut st: State, mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, mailapp.Ask, std.sys.Clock } {
+    let asked = st.cfg.control_mail && mailapp.Ask.check_for_new_mail(true)
     if asked { st.asked.checked_ns = std.perf.now_ns() }
     st.sync.dirty_ns = 1
     let _ = st.refresh(std.perf.now_ns())
@@ -161,7 +161,7 @@ pub fn level_for(route: u32) -> u8 {
 }
 
 /// Answers one request into `o`.
-pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, mailapp.Ask, std.sys.Clock } {
     st.requests += 1
     let s = st.snap
     match route {
@@ -213,7 +213,7 @@ pub fn door_says(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Reques
     match admitted(state, req) { .Ok(_) => .None, .Err(r) => .Some(r) }
 }
 
-layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { sqlite3.Lib, std.sys.Fs, mailapp.Ask, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         // How long a request may be, held before its body is read: a file for the one route
         // that takes files, and what JSON needs for all others.

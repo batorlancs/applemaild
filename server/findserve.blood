@@ -22,7 +22,7 @@ pub fn no_index() -> FindIndex {
 }
 
 /// Builds the index over every message Mail lists, with the text the store has for it.
-pub fn build_find(cfg: Config) -> FindIndex needs { sqlite3.Lib, std.sys.Fs, std.tasks.Tasks } fails { sqlite3.Error } {
+pub fn build_find(cfg: Config) -> FindIndex needs { sqlite3.Lib, std.tasks.Tasks } fails { sqlite3.Error } {
     let s = Snapshot.load(cfg.index, cfg.accounts_db)?
     let b = FindBuilder.new()
     let docs: Vec<Doc> = []
@@ -69,7 +69,7 @@ fn people_text(s: Snapshot, i: u64) -> str {
 }
 
 /// The worker: waits until an index is wanted, builds it and hands it over.
-pub fn build_when_wanted(cfg: Config, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { sqlite3.Lib, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+pub fn build_when_wanted(cfg: Config, bench: std.sync.Shared<std.sync.Mutex<Bench>>) needs { sqlite3.Lib, std.tasks.Tasks } {
     while true {
         let (go, stop) = std.sync.Shared.with_mutex(bench, { mut b => let w = b.wanted; b.wanted = false; (w, b.stop) })
         if stop { return }

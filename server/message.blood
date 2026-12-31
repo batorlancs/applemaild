@@ -218,7 +218,7 @@ fn disposition(name: str) -> str {
 }
 
 /// `GET /v1/messages/{id}/files/{part}`: the bytes of one file of a message.
-pub fn put_file_bytes(mut o: std.bytes.Bytes, cfg: Config, s: Snapshot, i: u64, part: str, as_path: bool) -> Reply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn put_file_bytes(mut o: std.bytes.Bytes, cfg: Config, s: Snapshot, i: u64, part: str, as_path: bool) -> Reply needs { std.sys.Fs, mailapp.Ask, std.sys.Clock } {
     let .Some(m) = open_message(cfg.mail_root, s, i) else {
         return json(problem(mut o, 404, "no_file", "Mail has no file for this message on this Mac"))
     }

@@ -1,0 +1,45 @@
+namespace applemaild
+
+fn a_box(row: i64, account: u64, path: str) -> Mailbox {
+    Mailbox { rowid: row, key: 9000 + row.to_u64(), account, url: "", path: path.clone(), name: path.clone(), role: role_of(path), unread: 0 }
+}
+
+/// Two accounts. `G` is Gmail's shape: every message in All Mail, labels beside it.
+/// `F` has plain folders. The numbers are the positions the tests name.
+fn two_accounts() -> Snapshot {
+    let s = no_mail()
+    s.accounts.push(Account { id: "G", kind: "imap", name: "", address: "" })
+    s.accounts.push(Account { id: "F", kind: "ews", name: "", address: "" })
+    s.accounts.push(Account { id: "bare", kind: "imap", name: "", address: "" })
+    s.mailboxes.push(a_box(1, 0, "[Gmail]/All Mail"))
+    s.mailboxes.push(a_box(2, 0, "INBOX"))
+    s.mailboxes.push(a_box(3, 0, "[Gmail]/Trash"))
+    s.mailboxes.push(a_box(4, 0, "Work"))
+    s.mailboxes.push(a_box(5, 1, "Inbox"))
+    s.mailboxes.push(a_box(6, 1, "Archive"))
+    s.mailboxes.push(a_box(7, 1, "Deleted Items"))
+    s.mailboxes.push(a_box(8, 1, "Projects"))
+    s.mailboxes.push(a_box(9, 2, "INBOX"))
+    s.label_from.push(0)
+    s
+}
+
+const ALL: u32 = 0
+
+const G_INBOX: u32 = 1
+
+/// Adds a message to mailbox `home`, filed under `labels` too. Gives its position.
+fn add_message(mut s: Snapshot, home: u32, labels: Vec<u32>) -> u64 {
+    let i = s.rowid.len()
+    s.rowid.push(100 + i.to_i64())
+    s.key.push(500 + i)
+    s.by_key.insert(500 + i, i.to_u32())
+    s.mailbox.push(home)
+    for l in labels { s.label_box.push(l) }
+    s.label_from.push(s.label_box.len().to_u32())
+    i
+}
+
+fn someone(name: str, address: str) -> mime.Addr {
+    mime.Addr { name: name.clone(), address: address.clone() }
+}

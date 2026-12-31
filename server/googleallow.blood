@@ -38,17 +38,17 @@ fn random_hex() -> str needs { std.sys.Random } fails { std.os.Errno } {
 }
 
 /// The allowed account, or what went wrong, in words for the user.
-fn allow_account(at: GoogleAt, page: str, file: str, address: str, show_only: bool) -> Result<Allowed, str> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn allow_account(at: GoogleAt, page: str, file: str, address: str, show_only: bool) -> Result<Allowed, str> needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, mailapp.Ask, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let text = std.sys.Fs.read_text(file) ?? ""
     let keys = try { std.json.decode<ClientFile>(text)?.installed } catch { std.json.Bad { .. } => return .Err("${file} is not the file Google gives for a \"Desktop app\"") }
-    let secret = try { random_hex()? } catch { _ => return .Err("the system gave no random bytes") }
-    let mine = try { random_hex()? } catch { _ => return .Err("the system gave no random bytes") }
+    let secret = try { random_hex()? } catch { std.os.Errno { .. } => return .Err("the system gave no random bytes") }
+    let mine = try { random_hex()? } catch { std.os.Errno { .. } => return .Err("the system gave no random bytes") }
     let back = "http://127.0.0.1:${at.back_port}/"
     let proof = base64_url(std.crypto.sha256(std.bytes.of_str(secret)))
     let hint = if address.len() > 0 { "&login_hint=${escaped(address)}" } else { "" }
     let url = "${page}?response_type=code&client_id=${escaped(keys.client_id)}&redirect_uri=${escaped(back)}&scope=${escaped(SCOPE)}&access_type=offline&prompt=consent&code_challenge=${proof}&code_challenge_method=S256&state=${mine}${hint}"
     std.sys.Stdio.eprintln("Opening Google's page in the browser. If it does not open, go to:\n${url}")
-    if !show_only { let _ = open_page(url) }
+    if !show_only { let _ = mailapp.Ask.open_page(url) }
     let answer = std.sync.Shared.new_mutex(Answer { code: "", over: false, state: mine })
     defer std.sync.Shared.release_mutex(move answer)
     let until = std.perf.now_ns() + 600000000000
@@ -59,7 +59,7 @@ fn allow_account(at: GoogleAt, page: str, file: str, address: str, show_only: bo
             })?
         }
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } | http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => false }
     if !served { return .Err("port ${at.back_port} is in use") }
     let code = std.sync.Shared.with_mutex(answer, { a => a.code.clone() })
     if code.len() == 0 { return .Err("it was not allowed") }
@@ -75,7 +75,7 @@ fn allow_account(at: GoogleAt, page: str, file: str, address: str, show_only: bo
             if tries == 0 {
                 let on = "${API_PAGE}?project=${escaped(keys.project_id ?? "")}&authuser=${escaped(address)}"
                 std.sys.Stdio.eprintln("Allowed. Now click Enable on the page that opens, and wait here a moment:\n${on}")
-                if !show_only { let _ = open_page(on) }
+                if !show_only { let _ = mailapp.Ask.open_page(on) }
             }
             tries += 1
             std.sys.Clock.sleep(std.time.seconds(3))
@@ -88,7 +88,7 @@ fn allow_account(at: GoogleAt, page: str, file: str, address: str, show_only: bo
 }
 
 /// Allows one account with the key in `file`; false after saying what went wrong.
-fn allow_and_keep(cfg: Config, at: GoogleAt, file: str, address: str) -> bool needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn allow_and_keep(cfg: Config, at: GoogleAt, file: str, address: str) -> bool needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, mailapp.Ask, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let page = if at.fake { "${at.token}/auth" } else { ASK_PAGE }
     match allow_account(at, page, file, address, at.fake) {
         .Err(why) => { std.sys.Stdio.eprintln("applemaild: ${why}\nTo try again with the same key: applemaild google allow '${file}' ${address}"); false },
@@ -106,7 +106,7 @@ applemaild google list                   the accounts you allowed
 applemaild google forget ADDRESS         stop asking, and give the permission back
 "
 
-pub fn google_command(cfg: Config, at: GoogleAt, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn google_command(cfg: Config, at: GoogleAt, args: Vec<str>) -> u8 needs { http.Client, std.sys.Fs, std.sys.Random, std.sys.Stdio, mailapp.Ask, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let what = if args.len() > 1 { args[1].clone() } else { "" }
     if what == "list" {
         for a in allowed_accounts(cfg.data_dir) { std.sys.Stdio.write_out("${a.address}\n") ?? () }
@@ -115,7 +115,7 @@ pub fn google_command(cfg: Config, at: GoogleAt, args: Vec<str>) -> u8 needs { h
     if what == "forget" && args.len() > 2 {
         for a in allowed_accounts(cfg.data_dir) {
             if a.address != args[2] { continue }
-            let told = try { token_request(at, "/revoke", "token=${escaped(a.refresh_token)}")?.status == 200 } catch { _ => false }
+            let told = try { token_request(at, "/revoke", "token=${escaped(a.refresh_token)}")?.status == 200 } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
             let gone = forget_google(cfg.data_dir, a.address)
             std.sys.Stdio.eprintln(if !gone { "applemaild: could not remove the file" } else if told { "Forgotten, and Google took the permission back." } else { "Forgotten here. Google did not confirm; see https://myaccount.google.com/connections" })
             return if gone { 0 } else { 1 }

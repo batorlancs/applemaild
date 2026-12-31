@@ -69,7 +69,7 @@ layer Live(state: view std.sync.Shared<std.sync.Mutex<State>>): http.Exchange ne
 }
 
 /// Five times a second: looks after everything that follows Mail, then tells the listeners.
-layer Tick(state: view std.sync.Shared<std.sync.Mutex<State>>, bench: view std.sync.Shared<std.sync.Mutex<Bench>>): http.Ticker needs { http.SseHub, sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+layer Tick(state: view std.sync.Shared<std.sync.Mutex<State>>, bench: view std.sync.Shared<std.sync.Mutex<Bench>>): http.Ticker needs { http.SseHub, sqlite3.Lib, std.sys.Fs, mailapp.Ask, std.sys.Clock } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let news = std.sync.Shared.with_mutex(state, { mut st =>
             let now = std.perf.now_ns()

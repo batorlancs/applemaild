@@ -1,0 +1,127 @@
+namespace applemaild
+
+// A draft as a client sees it: its JSON, and what a request may change in it. Where drafts are
+// kept is `server/draftstore.blood`, their routes `server/draftroutes.blood`.
+
+/// The most files one draft takes, and the most bytes they may be together: what mail servers
+/// commonly take.
+pub const FILES_MOST: u64 = 50
+pub const FILES_CAP: u64 = 26214400
+
+/// The longest text of a draft. Mail is given it as an argument of a command, and macOS takes
+/// 1 MiB for all arguments of one command together.
+pub const BODY_CAP: u64 = 524288
+
+fn opt_text(c: std.json.Cursor, k: str) -> Option<str> {
+    try { c.opt_str(k)? } catch { std.json.Bad { .. } => .None }
+}
+
+fn put_draft(mut o: std.bytes.Bytes, d: Draft, files: Vec<DraftFile>) {
+    let nothing: Vec<str> = []
+    put_draft_with(mut o, d, files, nothing)
+}
+
+/// A draft, and after it the names in `left`, when there are any: the files of the message
+/// that could not go along with a forward of it. Said once, in the answer that made the draft.
+fn put_draft_with(mut o: std.bytes.Bytes, d: Draft, files: Vec<DraftFile>, left: Vec<str>) {
+    o.push_byte('{')
+    j_int(mut o, "id", d.id)
+    j_str(mut o, "from", d.sender)
+    j_str(mut o, "to", d.to_addr)
+    j_str(mut o, "cc", d.cc)
+    j_str(mut o, "bcc", d.bcc)
+    j_str(mut o, "subject", d.subject)
+    j_str(mut o, "body", d.body)
+    j_int(mut o, "revision", d.revision)
+    j_str(mut o, "state", d.state)
+    j_str(mut o, "error", d.error)
+    j_int(mut o, "created", d.created)
+    j_int(mut o, "updated", d.updated)
+    j_str(mut o, "kind", d.kind)
+    if d.about.len() > 0 { j_str(mut o, "message", d.about) }
+    open(mut o, "files", '[')
+    for f in files {
+        if f.draft != d.id { continue }
+        o.push_byte('{')
+        j_int(mut o, "id", f.id)
+        j_str(mut o, "name", f.name)
+        j_int(mut o, "size", f.size)
+        close(mut o, '}')
+    }
+    close(mut o, ']')
+    if left.len() > 0 {
+        open(mut o, "not_copied", '[')
+        for name in left {
+            std.json.push_str(mut o, name)
+            o.push_byte(',')
+        }
+        close(mut o, ']')
+    }
+    close(mut o, '}')
+}
+
+/// A draft with the same fields.
+fn same_draft(d: Draft) -> Draft {
+    Draft { id: d.id, sender: d.sender.clone(), to_addr: d.to_addr.clone(), cc: d.cc.clone(), bcc: d.bcc.clone(), subject: d.subject.clone(), body: d.body.clone(), revision: d.revision, state: d.state.clone(), error: d.error.clone(), send_key: d.send_key.clone(), created: d.created, updated: d.updated, kind: d.kind.clone(), about: d.about.clone() }
+}
+
+pub fn new_draft(now_s: i64) -> Draft {
+    Draft { id: 0, sender: "", to_addr: "", cc: "", bcc: "", subject: "", body: "", revision: 1, state: "draft", error: "", send_key: "", created: now_s, updated: now_s, kind: "new", about: "" }
+}
+
+/// A draft with what a request's JSON changes in it. `kind` and `message` say what a draft is
+/// when it is made, and are refused afterwards (`made` is false for a draft that exists).
+fn draft_fields(body: [u8], base: Draft, made: bool) -> Result<Draft, str> {
+    let d = same_draft(base)
+    let c = std.json.Cursor.new(body)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .Err("bad JSON") }
+    if kind != .Object { return .Err("body must be a JSON object") }
+    if opt_text(c, "from") is .Some(v) { d.sender = v }
+    if opt_text(c, "to") is .Some(v) { d.to_addr = v }
+    if opt_text(c, "cc") is .Some(v) { d.cc = v }
+    if opt_text(c, "bcc") is .Some(v) { d.bcc = v }
+    if opt_text(c, "subject") is .Some(v) { d.subject = v }
+    if opt_text(c, "body") is .Some(v) { d.body = v }
+    let as_kind = opt_text(c, "kind")
+    let about = opt_text(c, "message")
+    if !made && (as_kind is .Some(_) || about is .Some(_)) { return .Err("kind and message are set when a draft is made and cannot be changed") }
+    if as_kind is .Some(v) { d.kind = v }
+    if about is .Some(v) { d.about = v }
+    if d.kind != "new" && d.kind != "reply" && d.kind != "reply_all" && d.kind != "forward" { return .Err("kind must be new, reply, reply_all or forward") }
+    if d.kind == "new" && d.about.len() > 0 { return .Err("message is only for a reply or a forward: set kind") }
+    if d.kind != "new" && d.about.len() == 0 { return .Err("a reply or a forward needs message: the id of the message it answers or passes on") }
+    if !one_line(d.sender) || !one_line(d.to_addr) || !one_line(d.cc) || !one_line(d.bcc) || !one_line(d.subject) {
+        return .Err("from, to, cc, bcc and subject must each be one line")
+    }
+    if d.body.len() > BODY_CAP { return .Err("body is too long") }
+    d.sender = d.sender.trim().clone()
+    if d.sender.len() > 0 && !one_address(d.sender) { return .Err("from must be one address, like me@example.com") }
+    let lists = "to, cc and bcc must be recipients separated by commas, each an address or a name with its address: a@example.com, Ann Lee <ann@example.com>"
+    let .Some(to_addr) = recipients(d.to_addr) else { return .Err(lists) }
+    let .Some(cc) = recipients(d.cc) else { return .Err(lists) }
+    let .Some(bcc) = recipients(d.bcc) else { return .Err(lists) }
+    d.to_addr = recipients_text(to_addr)
+    d.cc = recipients_text(cc)
+    d.bcc = recipients_text(bcc)
+    .Ok(d)
+}
+
+/// The name a file of a draft is kept and sent under, or "" for a name that cannot be one: empty,
+/// too long, with a line break or another control character in it. What means something in a
+/// path is replaced (`safe_name`).
+pub fn file_name(name: str) -> str {
+    let b: [u8] = name.trim()
+    if b.len() == 0 || b.len() > 200 { return "" }
+    for c in b { if c < 32 || c == 127 { return "" } }
+    safe_name(name.trim())
+}
+
+fn open_draft(d: Draft) -> bool {
+    d.state == "draft" || d.state == "failed"
+}
+
+/// False when the request names a revision and the draft is at another.
+fn at_revision(q: [u8], d: Draft) -> bool {
+    if query_value(q, "rev") is .Some(v) { return (std.num.parse_i64(v) ?? -1) == d.revision }
+    true
+}

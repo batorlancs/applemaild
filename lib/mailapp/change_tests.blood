@@ -1,0 +1,46 @@
+namespace mailapp
+
+test "change: only the number is kept of what AppleScript says" {
+    assert script_error_number("0:0: execution error: Mail got an error: Can’t get message 1 of mailbox \"INBOX\" of account id \"x\" whose id = 5. Invalid index. (-1719)\n") == -1719
+    assert script_error_number("42:60: execution error: Mail got an error: Can’t get mailbox \"Nowhere\" of account id \"x\". (-1728)") == -1728
+    assert script_error_number("execution error: no account has this address (1001)\n\n") == 1001
+    assert script_error_number("") == 0
+    assert script_error_number("\n") == 0
+    assert script_error_number("something went wrong") == 0
+    assert script_error_number("(words)") == 0
+    assert script_error_number("()") == 0
+    assert script_error_number(")") == 0
+    assert script_error_number("5)") == 0
+    assert script_error_number("( -1 )") == 0
+    for n in [0i64, 1001, 1002, 1003, 1004, 1005, 1006, 1010, 1020, 1021, -1728, -1719, -1743, -600, 77] {
+        let text = script_error_text(n)
+        assert text.len() > 0 && !text.contains("@") && !text.contains("\"")
+    }
+    assert no_such_row(-1728) && no_such_row(-1719) && !no_such_row(0) && !no_such_row(-1712) && !no_such_row(1003)
+}
+
+test "change: nothing a script is given can be read as an option of osascript" {
+    let args: Vec<str> = ["-e--@x.org", "-eproperty p : 1 --\ta@x.org\n"]
+    let words = script_words("on run argv\nend run", args)
+    assert words.len() == 5
+    assert words[0] == "-e" && words[1] == "on run argv\nend run" && words[2] == "--"
+    assert words[3] == "-e--@x.org" && words[4] == "-eproperty p : 1 --\ta@x.org\n"
+}
+
+test "change: the text of a mail goes in as a signature of its own, never as content" {
+    assert SEND_MAIL.split("bodyText").len() == 4   // the argument, "is it empty", the signature
+    assert !SEND_MAIL.contains("set content of outMsg to bodyText")
+    assert SEND_MAIL.contains("make new signature with properties {name:my textName(), content:bodyText}")
+    assert SEND_MAIL.contains("set message signature of outMsg to theSig")
+    // Made once, cleared before it, after a send and after a failure.
+    assert SEND_MAIL.split("my dropTexts()").len() == 4
+    assert script_error_number("12:40: execution error: the text was not taken (1007)") == 1007
+    assert script_error_text(1007).contains("nothing was sent")
+}
+
+test "change: a Mail that answers no script is told apart, and says what to do" {
+    assert script_error_number("42:60: execution error: Mail does not answer (1021)") == 1021
+    let said = script_error_text(1021)
+    assert said.contains("quit Mail and open it again") && said.contains("Nothing was sent or changed")
+    assert SEND_MAIL.contains("my askFirst()") && CHANGE_MAIL.contains("my askFirst()")
+}
