@@ -135,6 +135,30 @@ pub const REFRESH: u32 = 13
 pub const MCP_STREAM: u32 = 14
 /// `server/live.blood` answers this one.
 pub const EVENTS: u32 = 15
+pub const ACTIONS: u32 = 16
+pub const DRAFTS: u32 = 17
+pub const DRAFT_CREATE: u32 = 18
+pub const DRAFT_GET: u32 = 19
+pub const DRAFT_EDIT: u32 = 20
+pub const DRAFT_DELETE: u32 = 21
+pub const DRAFT_SEND: u32 = 22
+pub const JOB: u32 = 23
+pub const DRAFT_FILE_ADD: u32 = 24
+pub const DRAFT_FILE_GET: u32 = 25
+pub const DRAFT_FILE_DELETE: u32 = 26
+
+/// The largest request that is not a file for a draft: JSON, which has no business being
+/// longer. Only the route that takes a file takes more, and both limits hold before the body
+/// is read (`Api.routes`).
+pub const JSON_CAP: u64 = 2097152
+
+/// The lowest token level a route needs: 0 read, 1 actions and drafts, 2 send.
+pub fn level_for(route: u32) -> u8 {
+    if route == DRAFT_SEND { return 2 }
+    if route == ACTIONS || route == DRAFTS || route == DRAFT_CREATE || route == DRAFT_GET || route == DRAFT_EDIT || route == DRAFT_DELETE { return 1 }
+    if route == DRAFT_FILE_ADD || route == DRAFT_FILE_GET || route == DRAFT_FILE_DELETE { return 1 }
+    0
+}
 
 /// Answers one request into `o`.
 pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
@@ -162,36 +186,72 @@ pub fn answer(mut st: State, route: u32, id: str, part: str, q: [u8], mut o: std
     }
 }
 
+/// The answer to a request that the door turns away.
+pub fn turned_away(no: Refusal) -> http.Response {
+    let o = std.bytes.Bytes.new()
+    let status = problem(mut o, no.status, no.code, no.message)
+    finish(mut o)
+    http.Response { status, content_type: "application/json", headers: if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }, body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+}
+
+/// The level a request brings, or why it is turned away: by the door, or because its token is
+/// not strong enough for the route it asks for. A request for no route passes when the door
+/// lets it in; whoever answers it says that there is no such route.
+pub fn admitted(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> Result<u8, Refusal> {
+    let auth = std.sync.Shared.with_mutex(state, { mut st => auth_level(req.header("host"), req.header("origin"), req.header("authorization"), st.cfg.port, st.tokens) })
+    let level = match auth {
+        .Ok(l) => l,
+        .Err(no) => return .Err(no),
+    }
+    if http.unmatched_response(req) is .None && level < level_for(req.route_id()) {
+        return .Err(Refusal { status: 403, code: "token_scope", message: "this token is not allowed to change mail; make a stronger one with `applemaild token --scope actions` or `--scope send`" })
+    }
+    .Ok(level)
+}
+
 pub fn door_says(state: std.sync.Shared<std.sync.Mutex<State>>, req: http.Request) -> Option<Refusal> {
-    std.sync.Shared.with_mutex(state, { mut st => refused(req.header("host"), req.header("origin"), req.header("authorization"), st.cfg.port, st.token) })
+    match admitted(state, req) { .Ok(_) => .None, .Err(r) => .Some(r) }
 }
 
 layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { sqlite3.Lib, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/v1/health", HEALTH)?
-        b.add(.Get, "/v1/accounts", ACCOUNTS)?
-        b.add(.Get, "/v1/mailboxes", MAILBOXES)?
-        b.add(.Get, "/v1/messages", MESSAGES)?
-        b.add(.Get, "/v1/messages/{id}", MESSAGE)?
-        b.add(.Get, "/v1/conversations", CONVERSATIONS)?
-        b.add(.Get, "/v1/conversations/{id}", CONVERSATION)?
-        b.add(.Get, "/v1/search", SEARCH)?
-        b.add(.Get, "/v1/changes", CHANGES)?
-        b.add(.Get, "/v1/messages/{id}/conversation", MESSAGE_CONVERSATION)?
-        b.add(.Get, "/v1/messages/{id}/raw", MESSAGE_RAW)?
-        b.add(.Get, "/v1/messages/{id}/files/{part}", MESSAGE_FILE)?
-        b.add(.Post, "/mcp", MCP)?
-        b.add(.Post, "/v1/refresh", REFRESH)?
-        b.add(.Get, "/mcp", MCP_STREAM)?
+        // How long a request may be, held before its body is read: a file for the one route
+        // that takes files, and what JSON needs for all others.
+        let json: http.BodyPlan = .Buffer { max_bytes: .Some(JSON_CAP) }
+        let file: http.BodyPlan = .Buffer { max_bytes: .Some(FILES_CAP + 65536) }
+        b.add_with_plan(.Get, "/v1/health", HEALTH, json)?
+        b.add_with_plan(.Get, "/v1/accounts", ACCOUNTS, json)?
+        b.add_with_plan(.Get, "/v1/mailboxes", MAILBOXES, json)?
+        b.add_with_plan(.Get, "/v1/messages", MESSAGES, json)?
+        b.add_with_plan(.Get, "/v1/messages/{id}", MESSAGE, json)?
+        b.add_with_plan(.Get, "/v1/conversations", CONVERSATIONS, json)?
+        b.add_with_plan(.Get, "/v1/conversations/{id}", CONVERSATION, json)?
+        b.add_with_plan(.Get, "/v1/search", SEARCH, json)?
+        b.add_with_plan(.Get, "/v1/changes", CHANGES, json)?
+        b.add_with_plan(.Get, "/v1/messages/{id}/conversation", MESSAGE_CONVERSATION, json)?
+        b.add_with_plan(.Get, "/v1/messages/{id}/raw", MESSAGE_RAW, json)?
+        b.add_with_plan(.Get, "/v1/messages/{id}/files/{part}", MESSAGE_FILE, json)?
+        b.add_with_plan(.Post, "/mcp", MCP, json)?
+        b.add_with_plan(.Post, "/v1/refresh", REFRESH, json)?
+        b.add_with_plan(.Get, "/mcp", MCP_STREAM, json)?
+        b.add_with_plan(.Post, "/v1/actions", ACTIONS, json)?
+        b.add_with_plan(.Get, "/v1/drafts", DRAFTS, json)?
+        b.add_with_plan(.Post, "/v1/drafts", DRAFT_CREATE, json)?
+        b.add_with_plan(.Get, "/v1/drafts/{id}", DRAFT_GET, json)?
+        b.add_with_plan(.Patch, "/v1/drafts/{id}", DRAFT_EDIT, json)?
+        b.add_with_plan(.Delete, "/v1/drafts/{id}", DRAFT_DELETE, json)?
+        b.add_with_plan(.Post, "/v1/drafts/{id}/send", DRAFT_SEND, json)?
+        b.add_with_plan(.Get, "/v1/jobs/{id}", JOB, json)?
+        b.add_with_plan(.Post, "/v1/drafts/{id}/files", DRAFT_FILE_ADD, file)?
+        b.add_with_plan(.Get, "/v1/drafts/{id}/files/{file}", DRAFT_FILE_GET, json)?
+        b.add_with_plan(.Delete, "/v1/drafts/{id}/files/{file}", DRAFT_FILE_DELETE, json)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         // Before anything else: a stranger does not even learn which routes there are.
-        if door_says(state, req) is .Some(no) {
-            let o = std.bytes.Bytes.new()
-            let status = problem(mut o, no.status, no.code, no.message)
-            finish(mut o)
-            return http.Response { status, content_type: "application/json", headers: if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }, body: .Bytes(std.bytes.Bytes.into_vec(move o)) }
+        let level = match admitted(state, req) {
+            .Ok(l) => l,
+            .Err(no) => return turned_away(no),
         }
         if http.unmatched_response(req) is .Some(found) { return found.into_json_error() }
         let o = std.bytes.Bytes.with_capacity(32768)
@@ -199,10 +259,15 @@ layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { 
         let part = req.param(1) ?? ""
         let route = req.route_id()
         let reply = std.sync.Shared.with_mutex(state, { mut st =>
-            if route == MCP { mcp(mut st, req.body_bytes(), mut o) }
+            if route == MCP { mcp(mut st, req.body_bytes(), level, mut o) }
             else if route == REFRESH { refresh_now(mut st, mut o) }
             // MCP over HTTP: this server has no stream to offer, which the protocol says with 405.
             else if route == MCP_STREAM { let _ = problem(mut o, 405, "post_only", "send JSON-RPC with POST"); Reply { status: 405, kind: "application/json", headers: "Allow: POST\r\n" } }
+            else if route == DRAFT_FILE_GET { draft_file_bytes(st, id, part, mut o) }
+            else if route >= ACTIONS && route <= DRAFT_FILE_DELETE {
+                let status = answer_write(mut st, route, id, part, req.query(), req.body_bytes(), req.header("idempotency-key") ?? "", mut o)
+                json(status)
+            }
             else { answer(mut st, route, id, part, req.query(), mut o) }
         })
         if reply.kind == "application/json" { finish(mut o) }

@@ -1,19 +1,34 @@
 namespace applemaild
 
-// The MCP face: JSON-RPC over `POST /mcp`. Every tool reads; none can change mail. A tool
-// call becomes the same request a REST client would make, so both faces give the same answers.
+// The MCP face: JSON-RPC over `POST /mcp`. By default only the read tools exist. A stronger
+// token adds actions and drafts; sending appears only with a send token and the dangerous flag.
+// A tool call becomes the same request a REST client would make, so both faces give the same
+// answers.
 
-const TOOLS: str = r#"{"tools":[
-{"name":"mail_search","description":"Search all mail on this Mac, best match first. Words are also found in other forms, as parts of longer words and with typing mistakes, so do not repeat a word in several forms. It knows words, not meaning: ask in several ways at once, separated by |, for example: dentist invoice | zahnarzt rechnung | dental practice bill. Each way is 1 to 4 telling words, the ones the sender would have written; leave out words like mail or find, and add the other languages this mailbox is in. Names and codes work as they are. Each result has an id for mail_read, the words that matched, and a snippet. If the right mail is not there, ask again in other words. \"in\" changes how: best (default), all (every word must be there, newest first, \"quoted phrases\" and word* work), body, subject, from, to.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"in":{"type":"string","enum":["best","all","body","subject","from","to","any"]},"account":{"type":"string","description":"account id from mail_folders"},"mailbox":{"type":"string","description":"mailbox id from mail_folders"},"role":{"type":"string","enum":["inbox","sent","drafts","archive","all","trash","junk","other"]},"unread":{"type":"boolean"},"flagged":{"type":"boolean"},"attachments":{"type":"boolean"},"since":{"type":"string","description":"YYYY-MM-DD"},"until":{"type":"string","description":"YYYY-MM-DD"},"limit":{"type":"integer","default":20},"before":{"type":"string","description":"the \"next\" value of the page before"}},"required":["q"]}},
-{"name":"mail_list","description":"List mail, newest first, with the same filters as mail_search and no search words.","inputSchema":{"type":"object","properties":{"account":{"type":"string"},"mailbox":{"type":"string"},"role":{"type":"string","enum":["inbox","sent","drafts","archive","all","trash","junk","other"]},"unread":{"type":"boolean"},"flagged":{"type":"boolean"},"attachments":{"type":"boolean"},"since":{"type":"string"},"until":{"type":"string"},"limit":{"type":"integer","default":20},"before":{"type":"string"}}}},
-{"name":"mail_read","description":"Read one message: who, when, its text, and its files with their part numbers.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"max_chars":{"type":"integer","default":20000,"description":"cut the text after this many bytes"}},"required":["id"]}},
-{"name":"mail_conversation","description":"The whole conversation a message belongs to, oldest first.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"id of any message in it"}},"required":["id"]}},
-{"name":"mail_folders","description":"The mail accounts and their mailboxes, with ids, roles and counts.","inputSchema":{"type":"object","properties":{}}},
-{"name":"mail_file","description":"Where one file (attachment) of a message is on this Mac, to open or read it. Says so when Mail has not downloaded it.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"part":{"type":"string","description":"part number from mail_read"}},"required":["id","part"]}},
-{"name":"mail_status","description":"How many messages there are, how many are indexed for body search, and the current revision.","inputSchema":{"type":"object","properties":{}}}
-]}"#
+const TOOLS_READ: str = r#"{"name":"mail_search","description":"Search all mail on this Mac, best match first. Words are also found in other forms, as parts of longer words and with typing mistakes, so do not repeat a word in several forms. It knows words, not meaning: ask in several ways at once, separated by |, for example: dentist invoice | zahnarzt rechnung | dental practice bill. Each way is 1 to 4 telling words, the ones the sender would have written; leave out words like mail or find, and add the other languages this mailbox is in. Names and codes work as they are. Each result has an id for mail_read, the words that matched, and a snippet. If the right mail is not there, ask again in other words. \"in\" changes how: best (default), all (every word must be there, newest first, \"quoted phrases\" and word* work), body, subject, from, to.","inputSchema":{"type":"object","properties":{"q":{"type":"string"},"in":{"type":"string","enum":["best","all","body","subject","from","to","any"]},"account":{"type":"string","description":"account id from mail_folders"},"mailbox":{"type":"string","description":"mailbox id from mail_folders"},"role":{"type":"string","enum":["inbox","sent","drafts","archive","all","trash","junk","other"]},"unread":{"type":"boolean"},"flagged":{"type":"boolean"},"attachments":{"type":"boolean"},"since":{"type":"string","description":"YYYY-MM-DD"},"until":{"type":"string","description":"YYYY-MM-DD"},"limit":{"type":"integer","default":20},"before":{"type":"string","description":"the \"next\" value of the page before"}},"required":["q"]}},{"name":"mail_list","description":"List mail, newest first, with the same filters as mail_search and no search words.","inputSchema":{"type":"object","properties":{"account":{"type":"string"},"mailbox":{"type":"string"},"role":{"type":"string","enum":["inbox","sent","drafts","archive","all","trash","junk","other"]},"unread":{"type":"boolean"},"flagged":{"type":"boolean"},"attachments":{"type":"boolean"},"since":{"type":"string"},"until":{"type":"string"},"limit":{"type":"integer","default":20},"before":{"type":"string"}}}},{"name":"mail_read","description":"Read one message: who, when, its text, and its files with their part numbers.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"max_chars":{"type":"integer","default":20000,"description":"cut the text after this many bytes"}},"required":["id"]}},{"name":"mail_conversation","description":"The whole conversation a message belongs to, oldest first.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"id of any message in it"}},"required":["id"]}},{"name":"mail_folders","description":"The mail accounts and their mailboxes, with ids, roles and counts.","inputSchema":{"type":"object","properties":{}}},{"name":"mail_file","description":"Where one file (attachment) of a message is on this Mac, to open or read it. Says so when Mail has not downloaded it.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"part":{"type":"string","description":"part number from mail_read"}},"required":["id","part"]}},{"name":"mail_status","description":"How many messages there are, how many are indexed for body search, and the current revision.","inputSchema":{"type":"object","properties":{}}}"#
+
+const TOOLS_ACTIONS: str = r#"
+{"name":"mail_action","description":"Change one message: mark it read or unread, flag or unflag it, move it to a mailbox, archive it, or move it to Trash. Nothing is permanently deleted, and every change can be undone. Returns a job id at once; Mail does the change about a second later, and mail_job says how it went. Changes to one message run in the order asked. On Gmail accounts archive is refused (Mail cannot do it), and a message in Trash can only be moved to All Mail, and from there into a mailbox 3 minutes later.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"action":{"type":"string","enum":["read","unread","flag","unflag","move","archive","trash"]},"mailbox":{"type":"string","description":"target mailbox id for move"}},"required":["id","action"]}},
+{"name":"mail_drafts","description":"List drafts kept by applemaild. Drafts are not in Mail until someone sends them.","inputSchema":{"type":"object","properties":{}}},
+{"name":"mail_draft","description":"Read one draft, with its body, revision and the names of its files.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"mail_draft_new","description":"Create a draft. Nothing is sent and nothing reaches Mail; a person reviews it and sends it later. For a new message give from (the address of the account to send from, an account address from mail_folders), to, subject and body. To answer a message give kind reply or reply_all and message (its id); to pass one on give kind forward and message. Then from, to, cc and the subject are filled in from that message, the message's text is put under your body, and a forward takes the message's files along; give only body, and to for a forward. to, cc and bcc are recipients separated by commas, each an address or a name with its address: ann@example.com, Ann Lee <ann@example.com>. body is plain text. The answer lists the draft's files.","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["new","reply","reply_all","forward"]},"message":{"type":"string","description":"id of the message to answer or pass on"},"quote":{"type":"boolean","description":"false leaves the message's text out of a reply or forward","default":true},"from":{"type":"string"},"to":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}}}},
+{"name":"mail_draft_edit","description":"Change a draft that has not been sent. Give its id and any fields to change. Whether it is a reply and to which message cannot be changed: make a new draft for that.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"cc":{"type":"string"},"bcc":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},
+{"name":"mail_draft_delete","description":"Delete a draft and its files. Sends nothing. A draft that is being sent right now cannot be deleted.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},
+{"name":"mail_job","description":"Check a queued change or send job by the id its start returned.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}"#
+
+const TOOL_SEND: str = r#"
+{"name":"mail_send_draft","description":"DANGER: send a draft now, through Mail, to its recipients. This is irreversible and leaves the Mac. Only present because the server was started with --dangerously-allow-mcp-send.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"confirm":{"type":"integer","description":"the draft's revision, from mail_draft"},"key":{"type":"string","description":"idempotency key"}},"required":["id","confirm"]}}"#
 
 const ABOUT: str = "Read-only access to the mail that Apple Mail keeps on this Mac. Find messages with mail_search or mail_list, then read one with mail_read. Nothing here can send, move, delete or mark mail."
+
+const ABOUT_ACTIONS: str = "Access to the mail that Apple Mail keeps on this Mac. Find messages with mail_search or mail_list, then read one with mail_read. With this token mail_action can mark, flag, move, archive or trash a message, and drafts can be written and changed here, as new messages, replies or forwards. Nothing can be deleted for good, and a draft stays on this Mac until a person sends it. Never change a message the user did not ask you to change."
+
+const ABOUT_SEND: str = " DANGER: mail_send_draft is switched on in this server. It sends at once, to real people, and cannot be taken back. Use it only when the user asked you, in so many words, to send this very message."
+
+fn put_about(mut o: std.bytes.Bytes, st: State, level: u8) {
+    if level == 0 { j_str(mut o, "instructions", ABOUT); return }
+    j_str(mut o, "instructions", if st.cfg.allow_mcp_send && level >= 2 { "${ABOUT_ACTIONS}${ABOUT_SEND}" } else { ABOUT_ACTIONS.clone() })
+}
 
 fn rpc_open(mut o: std.bytes.Bytes, id: [u8]) {
     o.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
@@ -55,13 +70,29 @@ fn arguments_as_query(args: std.json.Cursor, mut q: std.bytes.Bytes) fails { std
     }
 }
 
+/// A tool's arguments as the JSON object a write route takes.
+fn arguments_as_json(args: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let it = args
+    out.push_byte('{')
+    let first = true
+    while true {
+        let .Some(f) = it.next_field()? else { break }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_bytes(mut out, f.key_raw)
+        out.push_byte(':')
+        out.push_bytes(f.value.raw()?)
+    }
+    out.push_byte('}')
+}
+
 fn text_item(mut o: std.bytes.Bytes, text: [u8]) {
     o.push_str("{\"type\":\"text\",\"text\":")
     std.json.push_str_bytes(mut o, text)
     o.push_str("},")
 }
 
-fn call(mut st: State, name: str, q: std.bytes.Bytes, mut o: std.bytes.Bytes) -> bool needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+fn call(mut st: State, name: str, q: std.bytes.Bytes, raw: [u8], level: u8, mut o: std.bytes.Bytes) -> bool needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
     let id = query_value(q.view_of(), "id") ?? ""
     let part = query_value(q.view_of(), "part") ?? ""
     // The tool's route, and what it asks for when the agent does not say: name, value.
@@ -73,31 +104,75 @@ fn call(mut st: State, name: str, q: std.bytes.Bytes, mut o: std.bytes.Bytes) ->
         "mail_file" => (MESSAGE_FILE, "&path=1", "", ""),
         "mail_status" => (HEALTH, "", "", ""),
         "mail_folders" => (ACCOUNTS, "", "", ""),
-        _ => return false,
+        _ => (999u32, "".clone(), "".clone(), "".clone()),
     }
+    let body = std.bytes.Bytes.new()
     let ask = std.bytes.Bytes.new()
     ask.push_bytes(q.view_of())
-    ask.push_str(always)
-    if name_of.len() > 0 && query_value(q.view_of(), name_of) is .None { ask.push_str("&${name_of}=${value}") }
+    let write_id = id.clone()
+    if route != 999 {
+        ask.push_str(always)
+        if name_of.len() > 0 && query_value(q.view_of(), name_of) is .None { ask.push_str("&${name_of}=${value}") }
+        let r = std.bytes.Bytes.new()
+        let reply = answer(mut st, route, id, part, ask.view_of(), mut r)
+        finish(mut r)
+        o.push_str("\"result\":{\"content\":[")
+        text_item(mut o, r.view_of())
+        if name == "mail_folders" {
+            r.clear()
+            let _ = answer(mut st, MAILBOXES, "", "", ask.view_of(), mut r)
+            finish(mut r)
+            text_item(mut o, r.view_of())
+        }
+        close(mut o, ']')
+        j_bool(mut o, "isError", reply.status >= 400)
+        close(mut o, '}')
+        return true
+    }
+    // The write tools share the REST routes and their JSON bodies.
+    if level == 0 { return false }
+    let c = std.json.Cursor.new(raw)
     let r = std.bytes.Bytes.new()
-    let reply = answer(mut st, route, id, part, ask.view_of(), mut r)
+    let status: u16 = 999
+    if name == "mail_action" || name == "mail_draft_new" || name == "mail_draft_edit" {
+        let args = try { c.field("params")?.field("arguments")? } catch { _ => return false }
+        let built = try { arguments_as_json(args, mut body)?; true } catch { _ => false }
+        if !built { return false }
+        if name == "mail_action" { status = answer_write(mut st, ACTIONS, "", "", "", body.view_of(), "", mut r) }
+        else if name == "mail_draft_new" { status = answer_write(mut st, DRAFT_CREATE, "", "", "", body.view_of(), "", mut r) }
+        else { write_id = query_value(q.view_of(), "id") ?? ""; status = answer_write(mut st, DRAFT_EDIT, write_id.clone(), "", "", body.view_of(), "", mut r) }
+    } else if name == "mail_drafts" {
+        status = answer_write(mut st, DRAFTS, "", "", "", [], "", mut r)
+    } else if name == "mail_draft" {
+        write_id = query_value(q.view_of(), "id") ?? ""
+        status = answer_write(mut st, DRAFT_GET, write_id.clone(), "", "", [], "", mut r)
+    } else if name == "mail_draft_delete" {
+        write_id = query_value(q.view_of(), "id") ?? ""
+        status = answer_write(mut st, DRAFT_DELETE, write_id.clone(), "", "", [], "", mut r)
+    } else if name == "mail_job" {
+        write_id = query_value(q.view_of(), "id") ?? ""
+        status = answer_write(mut st, JOB, write_id.clone(), "", "", [], "", mut r)
+    } else if name == "mail_send_draft" {
+        if !(st.cfg.allow_mcp_send && level >= 2) { return false }
+        write_id = query_value(q.view_of(), "id") ?? ""
+        let confirm = query_value(q.view_of(), "confirm") ?? ""
+        let idem = query_value(q.view_of(), "key") ?? ""
+        let qs = "confirm=${confirm}"
+        status = answer_write(mut st, DRAFT_SEND, write_id.clone(), "", std.bytes.of_str(qs), [], idem.clone(), mut r)
+    } else {
+        return false
+    }
     finish(mut r)
     o.push_str("\"result\":{\"content\":[")
     text_item(mut o, r.view_of())
-    if name == "mail_folders" {
-        r.clear()
-        let _ = answer(mut st, MAILBOXES, "", "", ask.view_of(), mut r)
-        finish(mut r)
-        text_item(mut o, r.view_of())
-    }
     close(mut o, ']')
-    j_bool(mut o, "isError", reply.status >= 400)
+    j_bool(mut o, "isError", status >= 400)
     close(mut o, '}')
     true
 }
 
 /// Answers one JSON-RPC message. A notification gets status 202 and no body.
-pub fn mcp(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
+pub fn mcp(mut st: State, body: [u8], level: u8, mut o: std.bytes.Bytes) -> Reply needs { std.sys.Fs, sqlite3.Lib, std.sys.Process, std.sys.Clock } {
     let c = std.json.Cursor.new(body)
     let method = try { c.field("method")?.as_str()? } catch { _ => "" }
     let id: Vec<u8> = try {
@@ -114,14 +189,22 @@ pub fn mcp(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> Reply needs { s
         o.push_str("\"result\":{")
         j_str(mut o, "protocolVersion", version)
         o.push_str("\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"applemaild\",\"version\":\"0.1.0\"},")
-        j_str(mut o, "instructions", ABOUT)
+        put_about(mut o, st, level)
         close(mut o, '}')
     } else if method == "ping" {
         o.push_str("\"result\":{},")
     } else if method == "tools/list" {
-        o.push_str("\"result\":")
-        o.push_str(TOOLS)
-        o.push_byte(',')
+        o.push_str("\"result\":{\"tools\":[")
+        o.push_str(TOOLS_READ)
+        if level >= 1 {
+            o.push_str(",")
+            o.push_str(TOOLS_ACTIONS)
+        }
+        if st.cfg.allow_mcp_send && level >= 2 {
+            o.push_str(",")
+            o.push_str(TOOL_SEND)
+        }
+        o.push_str("]},")
     } else if method == "tools/call" {
         let q = std.bytes.Bytes.new()
         let name = try {
@@ -129,7 +212,7 @@ pub fn mcp(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> Reply needs { s
             if params.opt_field("arguments")? is .Some(args) { arguments_as_query(args, mut q)? }
             params.field("name")?.as_str()?
         } catch { _ => "" }
-        if !call(mut st, name, q, mut o) {
+        if !call(mut st, name, q, body, level, mut o) {
             rpc_error(mut o, id, -32602, "no such tool")
             return json(200)
         }

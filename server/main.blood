@@ -11,11 +11,11 @@ fn has(args: Vec<str>, name: str) -> bool {
     args.contains(name)
 }
 
-const USAGE: str = "applemaild: a read-only local server for Apple Mail
+const USAGE: str = "applemaild: a local server for Apple Mail, read-only unless given a stronger token
 
   applemaild [serve]   serve http://127.0.0.1:8025 (the default)
   applemaild index     bring the search store up to date, then exit
-  applemaild token     print the token a request must bring (--header: as a JSON object of headers)
+  applemaild token     print a token (--scope read|actions|send, default read; --header)
   applemaild google    let Google tell of new Gmail at once (allow, list, forget)
 
   --mail DIR        Mail's folder (default ~/Library/Mail/V10)
@@ -28,6 +28,10 @@ const USAGE: str = "applemaild: a read-only local server for Apple Mail
                     Mail reads the state of every message of a Gmail account at each one)
   --check-locked N  serve: the same while the screen is locked (default 1800)
   --keep-mail-running  serve: start Mail without a window when it is not running
+  --dangerously-allow-mcp-send
+                    serve: DANGEROUS: let MCP clients with a send token send drafts without a
+                    human in between. Off by default. Agents must never turn this on themselves.
+                    It can mail anyone from your accounts; a mistake cannot be taken back.
   --limit N         index: read at most N messages in this run
   --quiet           index: print only the result
 "
@@ -50,6 +54,7 @@ fn config(args: Vec<str>) -> Config needs { std.sys.Env } {
         check_locked_s: std.num.parse_u64(arg_after(args, "--check-locked", "1800")) ?? 1800,
         keep_mail: has(args, "--keep-mail-running"),
         program,
+        allow_mcp_send: has(args, "--dangerously-allow-mcp-send"),
     }
 }
 
@@ -77,12 +82,23 @@ fn run_index(cfg: Config, args: Vec<str>) -> u8 needs { sqlite3.Lib, std.sys.Fs,
     done
 }
 
-/// The token, or `None` after saying why there is none.
-fn token_or_say(cfg: Config) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    try { Option.Some(own_token(cfg.data_dir)?) } catch {
+fn scope_level(scope: str) -> u8 {
+    if scope == "send" { 2 } else if scope == "actions" { 1 } else { 0 }
+}
+
+/// The token for one scope, or `None` after saying why there is none.
+fn token_or_say(cfg: Config, level: u8) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try { Option.Some(own_token(cfg.data_dir, level)?) } catch {
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("applemaild: cannot keep a token at ${path}"); .None },
         _ => { std.sys.Stdio.eprintln("applemaild: the system gave no random bytes for a token"); .None },
     }
+}
+
+fn tokens_or_say(cfg: Config) -> Option<ApiTokens> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(read) = token_or_say(cfg, 0) else { return .None }
+    let actions = kept_token(cfg.data_dir, 1)
+    let send = kept_token(cfg.data_dir, 2)
+    Option.Some(ApiTokens { read, actions, send })
 }
 
 fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsRoots, std.sys.Random, sqlite3.Lib, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
@@ -92,15 +108,19 @@ fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsR
             return 1
         }
     }
-    let .Some(token) = token_or_say(cfg) else { return 1 }
+    let .Some(tokens) = tokens_or_say(cfg) else { return 1 }
     std.sys.Stdio.eprintln("applemaild: ${snap.len()} messages loaded in ${snap.load_ns / 1000000} ms, http://127.0.0.1:${cfg.port}/v1/health")
     // Revisions go on from the clock, so one from before a restart is always older than this run.
     let born = std.time.wall_ns().to_u64() / 1000000
     let port = cfg.port
     let stamp = index_stamp(cfg.index)
+    if cfg.allow_mcp_send {
+        std.sys.Stdio.eprintln("applemaild: WARNING: MCP clients with a send token can send mail without asking you (--dangerously-allow-mcp-send).")
+    }
     if cfg.auto_index { let _ = start_indexer(cfg) }
+    let _ = draft_recover(cfg.data_dir)
     let cfg_copy = cfg.clone()
-    let first = State.new(move cfg, move token, move snap, born, stamp, std.perf.now_ns(), std.time.wall_ns() / 1000000000)
+    let first = State.new(move cfg, move tokens, move snap, born, stamp, std.perf.now_ns(), std.time.wall_ns() / 1000000000)
     first.apply_counts()
     first.store.stamp = index_stamp(store_path(first.cfg.data_dir))
     let state = std.sync.Shared.new_mutex(move first)
@@ -113,10 +133,13 @@ fn serve(move cfg: Config, at: GoogleAt) -> u8 needs { std.sys.Dns, std.sys.TlsR
         let google = fork {
             provide { http.DnsLookup, http.Client.Reactor(google_client(at)) } { follow_google(work, at, state, bench) }
         }
+        let writes = fork { run_writes(work, state) }
         let code = answer_requests(port, state, bench)
         std.sync.Shared.with_mutex(bench, { mut b => b.stop = true })
+        std.sync.Shared.with_mutex(state, { mut st => st.writes.stop = true })
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move google)
+        std.tasks.Task.cancel(move writes)
         code
     }
 }
@@ -126,7 +149,9 @@ fn answer_requests(port: u16, state: std.sync.Shared<std.sync.Mutex<State>>, ben
     try {
         provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.Memory(http.SseHubConfig {}), Api(state) } {
             provide { Live(state), Tick(state, bench) } {
-                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(200) })?
+                // The longest request any route takes: a file of a draft. Each route has its own limit
+                // (`Api.routes`), and nobody without the token gets as far as a body (`Live.check_head`).
+                http.serve_exchange(port, http.ServeOptions { tick_ms: .Some(200), config: http.Config { max_body: FILES_CAP + 65536 } })?
             }
         }
         0u8
@@ -147,7 +172,13 @@ pub fn main() -> u8 {
         let at = google_at(args, cfg.control_mail || arg_after(args, "--mail", "").len() == 0)
         if args.len() > 0 && args[0] == "index" { return run_index(cfg, args) }
         if args.len() > 0 && args[0] == "token" {
-            let .Some(token) = token_or_say(cfg) else { return 1 }
+            let scope = arg_after(args, "--scope", "read")
+            if scope != "read" && scope != "actions" && scope != "send" {
+                std.sys.Stdio.eprintln("applemaild: --scope must be read, actions or send")
+                return 1
+            }
+            let level = scope_level(scope)
+            let .Some(token) = token_or_say(cfg, level) else { return 1 }
             std.sys.Stdio.write_out(if has(args, "--header") { "{\"Authorization\":\"Bearer ${token}\"}\n" } else { "${token}\n" }) ?? ()
             return 0
         }

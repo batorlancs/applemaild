@@ -91,6 +91,65 @@ class Server:
         self.log.close()
 
 
+class EventStream:
+    """An open `/v1/events` stream; `wait` gives the next event of one name, or None."""
+
+    def __init__(self, port, tok):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.s.sendall(f"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\n\r\n".encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            self.buf += self.s.recv(65536)
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        self.status = int(head.split()[1])
+        self.seen = []
+
+    def read(self, limit):
+        """Reads for up to `limit` seconds and keeps every event in `seen`."""
+        end = time.time() + limit
+        while True:
+            text = self.buf.replace(b"\r\n", b"\n")
+            while b"\n\n" in text:
+                block, text = text.split(b"\n\n", 1)
+                self.buf = text
+                f = {}
+                for line in block.decode().split("\n"):
+                    if line.startswith(":"):
+                        continue
+                    k, _, v = line.partition(":")
+                    f[k] = f.get(k, "") + v.removeprefix(" ")
+                if "data" in f:
+                    self.seen.append((f.get("event"), f.get("id"), json.loads(f["data"])))
+            left = end - time.time()
+            if left <= 0:
+                return
+            self.s.settimeout(left)
+            try:
+                d = self.s.recv(65536)
+            except (TimeoutError, socket.timeout, OSError):
+                return
+            if not d:
+                return
+            self.buf += d
+
+    def wait(self, name, wanted, limit=3.0):
+        """The first event called `name` whose data fits `wanted`, within `limit` seconds."""
+        end = time.time() + limit
+        at = 0
+        while True:
+            while at < len(self.seen):
+                event, _, d = self.seen[at]
+                at += 1
+                if event == name and all(d.get(k) == v for k, v in wanted.items()):
+                    return d
+            if time.time() >= end:
+                return None
+            self.read(0.2)
+
+    def close(self):
+        self.s.close()
+
+
 class HttpError(Exception):
     def __init__(self, status, data):
         super().__init__(f"HTTP {status}: {data}")

@@ -9,7 +9,7 @@ pub struct Config {
     port: u16
     /// Start the indexer when mail changes.
     auto_index: bool
-    /// May ask Mail.app to check for mail and to download attachments.
+    /// May ask Mail.app to check for mail, download attachments, change messages and send.
     control_mail: bool
     /// Seconds between the checks for new mail that Mail is asked for, and while the screen is
     /// locked; 0 is never.
@@ -19,6 +19,9 @@ pub struct Config {
     keep_mail: bool
     /// This program's own path, to start the indexer with.
     program: str
+    /// DANGEROUS: let MCP clients (with a send token) send drafts without a human. Off unless
+    /// someone starts the server with the flag that says they mean it.
+    allow_mcp_send: bool
 }
 
 /// One thing that happened to a message between two revisions.
@@ -99,8 +102,10 @@ pub struct FindSeen {
 /// What the server holds while it runs.
 pub struct State {
     cfg: Config
-    /// What a request must bring: `server/door.blood`.
-    token: str
+    /// What a request must bring: `server/door.blood`. The stronger two are read again every
+    /// two seconds (`keep_tokens`).
+    tokens: ApiTokens
+    tokens_read_ns: u64
     /// The picture of Mail's index, its number, and what changed before it.
     snap: Snapshot
     revision: u64
@@ -115,19 +120,31 @@ pub struct State {
     find: FindSeen
     /// The accounts whose new mail Google tells of (`server/google.blood`).
     google: Vec<GoogleSeen>
+    /// Jobs for Mail changes, drafts and sending (`server/writes.blood`).
+    writes: WriteState
 }
 
 /// The state at the start. `stamp` is the index's from before `snap` was loaded or right after.
-pub fn State.new(move cfg: Config, move token: str, move snap: Snapshot, revision: u64, stamp: u64, now_ns: u64, now_s: i64) -> State {
+pub fn State.new(move cfg: Config, move tokens: ApiTokens, move snap: Snapshot, revision: u64, stamp: u64, now_ns: u64, now_s: i64) -> State {
     State {
-        cfg, token, snap, revision, changes: [], told: revision, requests: 0,
+        cfg, tokens, tokens_read_ns: now_ns, snap, revision, changes: [], told: revision, requests: 0,
         sync: Sync { stamp, dirty_ns: 0, print: 0, print_ns: 0, looks: 0, wal: WalSeen.new(), reloads: 0, loaded_ns: 0, load_cost_ns: 0, loaded_s: now_s, error: "" },
         asked: MailAsked { checked_ns: now_ns, checked_locked_ns: now_ns, looked_ns: 0 },
         awaited: Waiting { list: [], looked_ns: 0 },
         store: StoreSeen { db: sqlite3.Db { raw: 0 }, stamp: 0, read_ns: 0, indexed: 0 },
         find: FindSeen { index: no_index(), builds: 0, stamp: 0, asked_ns: 0, error: "" },
         google: [],
+        writes: no_writes(),
     }
+}
+
+/// Reads the two stronger tokens again, every two seconds: one that was made while the server
+/// runs works without a restart, and one whose file was removed stops working.
+pub fn State.keep_tokens(mut st: State, now_ns: u64) needs { std.sys.Fs } {
+    if now_ns - st.tokens_read_ns < 2000000000 { return }
+    st.tokens_read_ns = now_ns
+    st.tokens.actions = kept_token(st.cfg.data_dir, 1)
+    st.tokens.send = kept_token(st.cfg.data_dir, 2)
 }
 
 /// The store open for reading, or `raw` 0 while the indexer has not made it.

@@ -32,7 +32,7 @@ fixtures:
 
 # The server against the invented mail: four parts beside each other, each on free ports.
 [parallel]
-e2e: e2e-routes e2e-sync e2e-live e2e-google
+e2e: e2e-routes e2e-sync e2e-live e2e-google e2e-writes
 
 # Every route, every answer compared with expected.json.
 e2e-routes: build fixtures
@@ -49,6 +49,21 @@ e2e-live: build fixtures
 # New Gmail, with a pretend Google.
 e2e-google: build fixtures
     python3 tests/e2e/google.py --binary out/applemaild
+
+# Tokens, reversible actions, drafts, sending and the MCP gate (no real mail touched).
+e2e-writes: build fixtures
+    python3 tests/e2e/writes.py --binary out/applemaild
+
+# Changes and sending on the real Mail, in the one account named: `just e2e-writes-live me@example.com`.
+# Not part of `all`, because it changes mail: it marks and moves one message of that account and
+# puts it back, and sends one mail from the account to itself. Prints ids, counts and timings only.
+e2e-writes-live account: build
+    python3 tests/e2e/writes_live.py --binary out/applemaild --account {{account}}
+
+# What state Mail is in for sending by script: running, hidden, stuck threads, the feature flag.
+# Only looks, prints numbers only. What each line means: docs/troubleshooting.md.
+doctor port="8025":
+    sh tests/mail-doctor.sh {{port}}
 
 # Rules that must hold on the real mailbox. Prints counts and timings only.
 e2e-real: build
