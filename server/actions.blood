@@ -94,9 +94,9 @@ pub fn action_args(s: Snapshot, w: Work) -> Result<Vec<str>, str> {
 }
 
 fn action_route(mut st: State, body: [u8], mut o: std.bytes.Bytes) -> u16 {
+    let wrong = wrong_body(body, ["id", "action", "mailbox"], [])
+    if wrong.len() > 0 { return problem(mut o, 400, "bad_request", wrong) }
     let c = std.json.Cursor.new(body)
-    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return problem(mut o, 400, "bad_request", "body must be a JSON object") }
-    if kind != .Object { return problem(mut o, 400, "bad_request", "body must be a JSON object") }
     let id = opt_text(c, "id") ?? ""
     let action = opt_text(c, "action") ?? ""
     let mailbox = opt_text(c, "mailbox") ?? ""

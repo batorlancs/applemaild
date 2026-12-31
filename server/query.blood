@@ -1,0 +1,98 @@
+namespace applemaild
+
+// The query string of a request, and the arguments of an MCP tool, checked whole before any of it
+// is used. A filter that is misspelled or makes no sense is an answer of 400 that names it: left
+// out, the list would hold more than was asked for, and a change would skip a check.
+
+const LIST_TAKES: [str; 13] = ["q", "in", "account", "mailbox", "role", "unread", "flagged", "attachments", "since", "until", "limit", "before", "brief"]
+
+/// The names a route takes in its query string.
+fn route_takes(route: u32) -> Vec<str> {
+    match route {
+        MESSAGES | CONVERSATIONS | SEARCH => [x.clone() for x in LIST_TAKES],
+        MAILBOXES => ["account"],
+        MESSAGE => ["html", "max_chars"],
+        CONVERSATION | MESSAGE_CONVERSATION => ["brief"],
+        MESSAGE_FILE => ["path"],
+        CHANGES | EVENTS => ["since"],
+        DRAFT_EDIT | DRAFT_FILE_DELETE => ["rev"],
+        DRAFT_FILE_ADD => ["name", "rev"],
+        DRAFT_SEND => ["confirm"],
+        _ => [],
+    }
+}
+
+/// The arguments of an MCP tool, as its schema in `mcp.blood` lists them. The tools whose
+/// arguments are a JSON body are not here: `wrong_body` checks those.
+fn tool_takes(tool: str) -> Vec<str> {
+    match tool {
+        "mail_search" => [x.clone() for x in LIST_TAKES if x != "brief"],
+        "mail_list" => [x.clone() for x in LIST_TAKES if x != "brief" && x != "q" && x != "in"],
+        "mail_read" => ["id", "max_chars"],
+        "mail_file" => ["id", "part"],
+        "mail_send_draft" => ["id", "confirm", "key"],
+        "mail_conversation" | "mail_draft" | "mail_draft_delete" | "mail_job" => ["id"],
+        _ => [],
+    }
+}
+
+/// What is wrong with a query string for `route`, which takes the names in `takes`, or "".
+fn wrong_query(route: u32, q: [u8], takes: [str]) -> str {
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    while at < q.len() {
+        let end = std.bytes.find_byte(q, at, q.len(), '&')
+        let eq = std.bytes.find_byte(q, at, end, '=')
+        let name = std.text.from_utf8_lossy(q[at..eq])
+        let value = if eq < end { percent_decode(q[eq + 1..end], true) } else { "" }
+        let empty = at == end
+        at = end + 1
+        if empty { continue }
+        let shown = name[0..name.floor_char_boundary(std.num.min(name.len(), 40))]
+        if is_one_of(name, seen) { return "'${shown}' is given twice" }
+        if !is_one_of(name, takes) {
+            if takes.len() == 0 { return "'${shown}' is not taken here; nothing is" }
+            let list = ""
+            for x in takes { list = "${list} ${x}" }
+            return "'${shown}' is not taken here; this takes:${list}"
+        }
+        let must = wrong_value(route, name, value)
+        if must.len() > 0 { return "'${shown}' must be ${must}" }
+        seen.push(name)
+    }
+    ""
+}
+
+/// What the value of `name` must be, when it is not that, or "". An id is not checked here: one
+/// that names nothing is a 404. Nor is the `since` of the changes: one that is no revision is
+/// answered with `reset`, which loses nothing. `confirm` and `name` have answers of their own.
+fn wrong_value(route: u32, name: str, value: str) -> str {
+    let n = whole_number(value)
+    match name {
+        "unread" | "flagged" | "attachments" | "brief" | "html" | "path" => if is_one_of(value, ["1", "0", "true", "false"]) { "" } else { "1, 0, true or false" },
+        "limit" => if (n ?? 0) >= 1 && (n ?? 0) <= 500 { "" } else { "a number from 1 to 500" },
+        "max_chars" => if (n ?? -1) >= 0 { "" } else { "a number, 0 or more" },
+        "rev" => if (n ?? -1) >= 0 { "" } else { "the draft's revision, a number" },
+        "since" | "until" => if route == CHANGES || route == EVENTS || moment_of(value) is .Some(_) { "" } else { "a day like 2026-12-29 or Unix seconds" },
+        "role" => if is_one_of(value, ["inbox", "sent", "drafts", "archive", "all", "trash", "junk", "outbox", "flagged", "important", "other"]) { "" } else { "inbox, sent, drafts, archive, all, trash, junk, outbox, flagged, important or other" },
+        "in" => {
+            if is_one_of(value, ["any", "subject", "from", "to"]) || (route == SEARCH && is_one_of(value, ["best", "all", "body"])) { "" }
+            else if route == SEARCH { "best, all, body, any, subject, from or to" }
+            else { "any, subject, from or to" }
+        },
+        "before" => if is_place(value) || (route == SEARCH && is_position(value)) { "" } else { NEXT_OF_BEFORE },
+        _ => "",
+    }
+}
+
+const NEXT_OF_BEFORE: str = "the \"next\" of the page before, from the same request"
+
+/// The `next` of a list by date: when the last message came, a dot and its row number.
+fn is_place(cursor: str) -> bool {
+    let dot = cursor.find(".") ?? cursor.len()
+    if dot == cursor.len() { return false }
+    whole_number(cursor[0..dot]) is .Some(_) && whole_number(cursor[dot + 1..cursor.len()]) is .Some(_)
+}
+
+/// The `next` of a best match search: how many were shown.
+fn is_position(cursor: str) -> bool { (whole_number(cursor) ?? -1) >= 0 }

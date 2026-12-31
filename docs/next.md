@@ -23,8 +23,6 @@ Known gaps, ready to be picked up. Take a line out in the commit that closes it.
   client fetching it first.
 - Drafts are applemaild's own: they are not in Mail's Drafts, so not on other devices, and
   Mail's own drafts cannot be changed or sent from here.
-- `to`, `cc` and `bcc` given as a JSON list instead of text are ignored without a word: the draft
-  is made with no recipient. It should be a 400, or be taken.
 - A sender name per draft: Mail uses the name the account has.
 - The other addresses of an account (aliases, or a login that is not the address): a reply
   fills `from` and leaves "yourself" out only for the address the account signs in with.

@@ -38,6 +38,8 @@ In reading order. From a feature to its files and tests: `.claude/skills/verify/
 | `search.blood`, `text.blood` | exact search over the store, snippets; folding, hashing, query values |
 | `jobs.blood` | the queue of changes and what became of each, the news for `/v1/events` |
 | `actions.blood` | reversible actions: what Mail would be asked for each (`plan_action`), and their route |
+| `query.blood` | the query string and the arguments of MCP tools, checked whole before any of it is used |
+| `body.blood` | the JSON body of a change, checked whole before any of it is used |
 | `drafts.blood`, `recipients.blood`, `answers.blood` | a draft's fields and JSON; who it goes to; what a reply or forward starts with |
 | `draftroutes.blood` | the routes of drafts, their files and sending, one function each |
 | `worker.blood` | the second thread, which takes the jobs one by one: the only code that needs `mailapp.Change` |

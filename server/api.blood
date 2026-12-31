@@ -105,12 +105,17 @@ fn search(mut st: State, q: [u8], mut o: std.bytes.Bytes) -> u16 needs { sqlite3
     let .Some(words) = query_value(q, "q") else { return problem(mut o, 400, "bad_request", "q is missing") }
     let scope = query_value(q, "in") ?? "best"
     let stored = st.has_store()
+    let before = query_value(q, "before")
+    // Pages go on in the order they began in: a place by date is from the exact search, which
+    // answered while the ranked index was not built yet.
+    if scope == "best" && before is .Some(b) && is_place(b) { scope = "all" }
     if scope == "best" {
         // The exact search answers for a phrase, and until the ranked index is built, a moment
         // after the start.
         if !words.contains("\"") && st.find.builds > 0 { return search_best(mut o, st.find.index, st.store.db, st.snap, q, st.revision) }
         scope = "all"
     }
+    if before is .Some(b) && !is_place(b) { return problem(mut o, 400, "bad_request", "'before' must be ${NEXT_OF_BEFORE}") }
     if scope == "body" && !stored { return problem(mut o, 503, "index_not_ready", "the search index is not built yet") }
     // What memory can answer needs no store.
     if !stored || (scope != "body" && scope != "all") { return list_messages(mut o, st.snap, q, st.revision, true) }
@@ -258,6 +263,10 @@ layer Api(state: view std.sync.Shared<std.sync.Mutex<State>>): http.App needs { 
         let id = req.param(0) ?? ""
         let part = req.param(1) ?? ""
         let route = req.route_id()
+        // What the address asks for is taken whole or refused, before anything is read or changed.
+        // `/mcp` has its arguments in the body and checks them itself.
+        let wrong = if route == MCP || route == MCP_STREAM { "" } else { wrong_query(route, req.query(), route_takes(route)) }
+        if wrong.len() > 0 { return turned_away(Refusal { status: 400, code: "bad_request", message: wrong }) }
         let reply = std.sync.Shared.with_mutex(state, { mut st =>
             if route == MCP { mcp(mut st, req.body_bytes(), level, mut o) }
             else if route == REFRESH { refresh_now(mut st, mut o) }

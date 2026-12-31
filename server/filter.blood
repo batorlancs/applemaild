@@ -34,12 +34,19 @@ fn number(q: [u8], name: str, fallback: i64) -> i64 {
 /// A moment given as Unix seconds or as a day, `2026-12-29`, which means its first second (UTC).
 pub fn moment(q: [u8], name: str, fallback: i64) -> i64 {
     let .Some(v) = query_value(q, name) else { return fallback }
+    moment_of(v) ?? fallback
+}
+
+fn moment_of(v: str) -> Option<i64> {
     let b: [u8] = v
     if b.len() == 10 && b[4] == '-' && b[7] == '-' {
         let y = std.num.parse_i64(v[0..4]) ?? 0
         let m = std.num.parse_i64(v[5..7]) ?? 0
         let d = std.num.parse_i64(v[8..10]) ?? 0
-        if y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { return fallback }
+        if y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 { return .None }
+        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+        let days = if m == 2 { if leap { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+        if d > days { return .None }
         // Days since 1970-01-01, by the civil calendar.
         let yy = if m <= 2 { y - 1 } else { y }
         let era = yy / 400
@@ -47,9 +54,13 @@ pub fn moment(q: [u8], name: str, fallback: i64) -> i64 {
         let mp = if m > 2 { m - 3 } else { m + 9 }
         let doy = (153 * mp + 2) / 5 + d - 1
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-        return (era * 146097 + doe - 719468) * 86400
+        return .Some((era * 146097 + doe - 719468) * 86400)
     }
-    std.num.parse_i64(v) ?? fallback
+    whole_number(v)
+}
+
+fn whole_number(v: str) -> Option<i64> {
+    try { Option.Some(std.num.parse_i64(v)?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
 }
 
 fn find_mailbox(s: Snapshot, id: str) -> u32 {

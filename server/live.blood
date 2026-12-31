@@ -53,6 +53,8 @@ layer Live(state: view std.sync.Shared<std.sync.Mutex<State>>): http.Exchange ne
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         // `Api` answers what the door refuses, for this route like for the others.
         if req.route_id() != EVENTS || http.unmatched_response(req) is .Some(_) || door_says(state, req) is .Some(_) { return .Reply(http.App.handle(mut req)) }
+        let wrong = wrong_query(EVENTS, req.query(), route_takes(EVENTS))
+        if wrong.len() > 0 { return .Reply(turned_away(Refusal { status: 400, code: "bad_request", message: wrong })) }
         let since = client_revision(req.header("last-event-id"), req.query())
         let level: u8 = match admitted(state, req) {
             .Ok(l) => l,
