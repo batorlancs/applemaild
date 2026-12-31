@@ -5,7 +5,14 @@
       "Bash(osascript *)",
       "Bash(killall Mail *)",
       "Bash(pkill Mail *)",
-      "Bash(pkill -x Mail *)"
+      "Bash(pkill -x Mail *)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)"
+    ],
+    "ask": [
+      "Bash(gh pr merge *)",
+      "Bash(gh repo edit *)",
+      "Bash(gh repo delete *)"
     ]
   },
   "hooks": {
