@@ -9,10 +9,33 @@ default: all
 all: check-all e2e-real
 
 # The part of it that needs no mail and no permission: invented mail only, works in any worktree.
-check-all: check test guard e2e
+# Notes in out/checked which files it passed on; `gh pr create` asks for that (.claude/hooks).
+check-all:
+    #!/bin/sh
+    set -e
+    before=$(sh tests/tree.sh)
+    {{just_executable()}} checks e2e
+    mkdir -p out
+    if [ "$(sh tests/tree.sh)" = "$before" ]; then echo "$before" > out/checked; echo "check-all: passed on $before"
+    else echo "check-all: passed, but files changed meanwhile; run it again before a pull request"; exit 1; fi
+
+# While working: all of it but the two parts that wait for real timers (e2e-live, e2e-google).
+quick: checks e2e-fast
+
+# What needs no server, beside each other.
+[parallel]
+checks: check lint guard docs test build fixtures
+
+[parallel]
+[private]
+e2e-fast: e2e-routes e2e-sync e2e-writes
 
 check:
     {{blood}} check
+
+# Fails on a warning. A failure that is dropped on purpose names the error it drops.
+lint:
+    {{blood}} lint
 
 # Unit tests of every package, the ones outside the workspace too.
 test:
@@ -30,7 +53,7 @@ fixtures:
         python3 tests/fixtures/build.py --out tests/fixtures/out
     fi
 
-# The server against the invented mail: four parts beside each other, each on free ports.
+# The server against the invented mail: five parts beside each other, each on free ports.
 [parallel]
 e2e: e2e-routes e2e-sync e2e-live e2e-google e2e-writes
 
@@ -42,11 +65,11 @@ e2e-routes: build fixtures
 e2e-sync: build
     python3 tests/e2e/sync.py --binary out/applemaild
 
-# /v1/events, dropped connections and a restart.
+# /v1/events, dropped connections and a restart. One part alone: `python3 tests/e2e/live.py --part client`.
 e2e-live: build fixtures
     python3 tests/e2e/live.py --binary out/applemaild
 
-# New Gmail, with a pretend Google.
+# New Gmail, with a pretend Google. One part alone: `python3 tests/e2e/google.py --part allow`.
 e2e-google: build fixtures
     python3 tests/e2e/google.py --binary out/applemaild
 
@@ -80,9 +103,20 @@ find: build
     python3 bench/find/run.py out/find.db bench/find/queries.jsonl --split dev
     python3 bench/find/run.py out/find.db bench/find/queries.jsonl --split dev --engines sqlite-now,sqlite-best-any,blood --rewritten bench/find/rewritten.jsonl
 
-# Fails when anything that could change mail is in the code.
+# Fails when anything that could change mail is in the code, or when the guard no longer sees it.
 guard:
-    sh tests/guard.sh
+    python3 tests/guard.py
+    python3 tests/guard_selftest.py
+
+# Fails when the notes name a file or a recipe that is gone, or leave out a route or a tool.
+docs:
+    python3 tests/map_check.py
+
+# Asks a server of its own, on a copy of the invented mail: `just try 'GET /v1/messages?limit=1'`.
+# All of what it can do: `python3 tests/try.py --help`.
+[positional-arguments]
+try *steps: build fixtures
+    python3 tests/try.py "$@"
 
 # Starts the server on the real mailbox.
 run: build
